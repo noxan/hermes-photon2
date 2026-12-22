@@ -1116,7 +1116,7 @@ def test_stop_overtakes_a_download(tmp_path, monkeypatch, late):
                 assert got == ["stop", "no"] and ad._state.cursor == 0
                 release[0].set()
                 await asyncio.sleep(0.2)
-                assert got == ["stop", "no", "file", "yes", "chat"] and ad._state.cursor == 6
+                assert got == ["stop", "no", "file", "yes", "chat", "stop"] and ad._state.cursor == 6
                 session.cancel()
                 await asyncio.wait({session}, timeout=1)
                 assert session.done() and not ad._command_tasks
@@ -1391,6 +1391,57 @@ def test_overtaken_messages_stay_literal_after_a_drop(tmp_path, monkeypatch):
         assert got == [("deny", True), ("photo", False)] and ad._state.cursor == 1
         session, drop = await connect(*queued)  # the replay
         assert got[2:] == [("approve", False)] and ad._state.cursor == 3
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_stop_runs_again_in_its_place(tmp_path, monkeypatch):
+    async def scenario(ad, got, release, connect):
+        session, drop = await connect((1, _photo()), (2, _text("yes", "yes")), (3, _text("stop", "/stop")))
+        assert got == [("stop", True)]
+        release.set()
+        await asyncio.sleep(0.2)
+        assert got == [("stop", True), ("photo", False), ("yes", False), ("stop", True)]
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_stop_before_a_deny_stays_a_command(tmp_path, monkeypatch):
+    async def scenario(ad, got, release, connect):
+        session, drop = await connect((1, _photo()), (2, _text("stop", "/stop")), (3, _text("deny", "/deny")))
+        release.set()
+        await asyncio.sleep(0.2)
+        assert got == [("stop", True), ("deny", True), ("photo", False), ("stop", True)]
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("wait,overlaps", [(5, False), (0.05, True)])
+def test_stop_waits_for_its_first_run(tmp_path, monkeypatch, wait, overlaps):
+    monkeypatch.setattr(mod, "ABANDON_TIMEOUT", wait)
+
+    async def scenario(ad, got, release, connect):
+        finish, log = asyncio.Event(), []
+
+        async def handle(ev):
+            log.append(ev.message_id)
+            if log == ["stop"]:  # the shortcut's run stays busy
+                await finish.wait()
+                log.append("stopped")
+        ad.handle_message = handle
+        stop = (2, _text("stop", "/stop"))
+        session, drop = await connect((1, _photo()), stop)
+        drop()
+        release.set()
+        await asyncio.wait_for(session, 2)
+        session, drop = await connect(stop)  # replayed while the first run is still going
+        finish.set()
+        await asyncio.sleep(0.1)
+        expected = ["stop", "photo", "stop", "stopped"] if overlaps else ["stop", "photo", "stopped", "stop"]
+        assert log == expected and ad._state.cursor == 2
         session.cancel()
 
     _behind_download(tmp_path, monkeypatch, scenario)
