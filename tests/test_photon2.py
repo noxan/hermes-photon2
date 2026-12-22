@@ -48,6 +48,10 @@ ALLOW = mod.parse_allowlist(f"{PHONE}, {EMAIL}")
     (event(space_kind="group"), False),                        # not a direct space
     (event(project="pho_prj_other"), False),                   # other project
     (event(content={"type": "attachment", "attachmentId": "a"}), False),
+    (event(content={"type": "voice", "attachmentId": "pho_att_1"}), True),
+    (event(content={"type": "attachment", "attachmentId": "pho_att_1", "metadata": {"voice": {}}}), True),
+    (event(content={"type": "voice", "attachmentId": "../messages"}), False),
+    (event(handle="+15559999999", content={"type": "voice", "attachmentId": "pho_att_1"}), False),
     (event(receiver={**AGENT, "kind": "human"}), False),
     ({**event(), "type": "message.read"}, False),
 ])
@@ -140,6 +144,46 @@ def test_stream_and_reply(tmp_path, monkeypatch):
             ad2.handle_message = capture
             await ad2._stream_session()
             assert FakeSio.subscribed[0][1]["startSeq"] == 6
+
+    asyncio.run(run())
+
+
+def test_voice(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
+    monkeypatch.setenv("PHOTON2_API_KEY", "pho_sk_x")
+    monkeypatch.setenv("PHOTON2_ALLOWED_USERS", PHONE)
+    monkeypatch.setattr(mod, "VOICE_RETRY_DELAY", 0)
+    audio, calls = b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 64, []
+
+    async def content(request):
+        assert request.headers["Authorization"] == "Bearer pho_sk_x"
+        calls.append(request.match_info["id"])
+        if request.match_info["id"] == "gone":
+            return web.Response(status=404)
+        if len(calls) == 1:
+            return web.Response(status=409)  # not ready yet
+        return web.Response(body=audio, content_type="application/octet-stream")
+
+    async def run():
+        app = web.Application()
+        app.router.add_get(f"/v1/projects/{PROJECT}/attachments/{{id}}/content", content)
+        async with TestServer(app) as server:
+            monkeypatch.setenv("PHOTON2_API_HOST", str(server.make_url("")))
+            ad = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+            got = []
+
+            async def capture(ev):
+                got.append(ev)
+            ad.handle_message = capture
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await ad._handle(event("v1", content={"type": "voice", "attachmentId": "ok"}))
+                await ad._handle(event("v2", content={"type": "voice", "attachmentId": "gone"}))
+            assert calls == ["ok", "ok", "gone"]  # 409 retried, 404 not
+            ok, failed = got
+            assert ok.message_type == mod.MessageType.VOICE and ok.media_types == ["audio/mp4"]
+            assert Path(ok.media_urls[0]).read_bytes() == audio
+            assert failed.message_type == mod.MessageType.TEXT and "could not be downloaded" in failed.text
 
     asyncio.run(run())
 
