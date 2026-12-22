@@ -937,6 +937,36 @@ def test_ambiguous_failure_keeps_parent_and_key(tmp_path, monkeypatch, status):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_validation_issues_are_logged_without_content(tmp_path, monkeypatch, caplog, wrapped):
+    def issue(path, code="invalid_type"):
+        return {"path": path, "code": code, "location": "json", "message": "secret message"}
+    issues = [issue("/content/text"), issue("secret path\nforged", "too_big"), issue("p" * 65, "secret code!"),
+              "secret", issue("$.parts[0]", 5), issue("/sixth")]
+    answers = [{"code": "VALIDATION_FAILED", "detail": "secret detail", "title": "secret title", "issues": issues},
+               {"code": "VALIDATION_FAILED", "issues": "secret"}, ["secret"]]
+
+    async def post(request):
+        body = answers.pop(0)
+        return web.json_response({"error": body} if wrapped else body, status=422)
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
+        async with TestServer(app) as server:
+            host, route = str(server.make_url("")).rstrip("/"), {"space": "s", "agent": "a"}
+            content = {"type": "text", "format": "plain", "text": "hi"}
+            async with mod.aiohttp.ClientSession() as session:
+                errors = [(await mod._post_message(session, host, PROJECT, "pho_sk_x", route, content)).error
+                          for _ in range(3)]
+        assert errors == ["HTTP 422 VALIDATION_FAILED"] * 2 + ["HTTP 422"]
+
+    asyncio.run(run())
+    assert [r.getMessage() for r in caplog.records if "issues" in r.getMessage()] == [
+        "photon2 send issues: /content/text invalid_type, too_big, $.parts[0]"]
+    assert "secret" not in caplog.text and "sixth" not in caplog.text
+
+
 def test_react_tool(tmp_path, monkeypatch):
     from gateway.session_context import clear_session_vars, set_session_vars
     posts, space = [], "pho_spc_" + PHONE
