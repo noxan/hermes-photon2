@@ -161,6 +161,10 @@ def _words(part: dict) -> str:
     return html.unescape(re.sub(r"<[^<>]*>", "", text)) if part.get("format") == "xml" else text
 
 
+def _first_word(text: str) -> str:
+    return next(iter(text.split(maxsplit=1)), "").lower()
+
+
 def _tapback(content: dict) -> str:
     """The accepted emoji of a reaction, "" for any other (image reactions included)."""
     kind, raw = content.get("kind", "emoji"), _str(content.get("reaction"))
@@ -648,6 +652,7 @@ class Photon2Adapter(BasePlatformAdapter):
         self._typing: Dict[str, float] = {}  # chat -> when typing was last sent
         self._read_tasks: set = set()
         self._command_tasks: set = set()  # /stop and /deny handled past a download
+        self._overtaken: Dict[str, int] = {}  # space -> highest seq of such a command, kept across reconnects
         self._session = None
         self._task: Optional[asyncio.Task] = None
         self._fatal_task: Optional[asyncio.Task] = None
@@ -736,12 +741,17 @@ class Photon2Adapter(BasePlatformAdapter):
         last_queued = self._state.cursor
         busy = False  # an event is in the worker's hand
         acked_at = 0.0
-        urgent: list = []  # queued /stop and /deny, which must not wait for a download
+        urgent: list = []  # (seq, space, event) of queued /stop and /deny, which must not wait for a download
         fetching = False
 
         def expedite():
-            while urgent:  # the worker meets them again later and finds them deduplicated
-                task = asyncio.create_task(self._handle(urgent.pop(0)))
+            while urgent:  # the worker meets them again later
+                seq, space, event = urgent.pop(0)
+                if seq <= self._state.cursor:  # already handled in order
+                    continue
+                # What it overtook must not approve or answer anything when its turn comes.
+                self._overtaken[space] = max(seq, self._overtaken.get(space, 0))
+                task = asyncio.create_task(self._handle(event, expedited=True))
                 self._command_tasks.add(task)
                 task.add_done_callback(self._command_done)
 
@@ -807,8 +817,9 @@ class Photon2Adapter(BasePlatformAdapter):
             except asyncio.QueueFull:  # take nothing more (no gaps): drain, then reconnect and replay
                 overflow = True
                 return
-            if self._is_urgent(event):
-                urgent.append(event)
+            space = self._urgent_space(event)
+            if space:
+                urgent.append((seq, space, event))
                 if fetching:
                     expedite()
 
@@ -830,7 +841,7 @@ class Photon2Adapter(BasePlatformAdapter):
                     continue
                 busy = True
                 try:
-                    await self._handle(event, on_fetching)
+                    await self._handle(event, on_fetching, seq)
                 except Exception as e:
                     self._failures[seq] = failed = self._failures.get(seq, 0) + 1
                     if failed < DISPATCH_ATTEMPTS:  # stop before later deliveries; resume from the saved cursor
@@ -885,25 +896,25 @@ class Photon2Adapter(BasePlatformAdapter):
             raise failed[0]
         return acked.is_set()
 
-    def _is_urgent(self, event) -> bool:
-        """An allowed sender's /stop or /deny (never /approve): the same gate as everything else."""
+    def _urgent_space(self, event) -> str:
+        """The space of an allowed sender's /stop or /deny (never /approve), else "". Same gate as everything else."""
         try:
             hit = screen_event(event, project_id=self._project_id, allowlist=self._allow, recipient=self._recipient)
         except Exception:
-            return False
+            return ""
         if hit is None:
-            return False
+            return ""
         msg, _, text, attachments = hit
-        words = text.split(maxsplit=1)
-        return (not attachments and msg["content"].get("type") != "reaction" and bool(words)
-                and words[0].lower() in ("/stop", "/deny"))
+        urgent = (not attachments and msg["content"].get("type") != "reaction"
+                  and _first_word(text) in ("/stop", "/deny"))
+        return msg["space"]["id"] if urgent else ""
 
     def _command_done(self, task: asyncio.Task) -> None:
         self._command_tasks.discard(task)
         if not task.cancelled() and task.exception():
             logger.error("[%s] command handling failed: %s", self.name, type(task.exception()).__name__)
 
-    async def _handle(self, event: dict, on_fetching=None) -> None:
+    async def _handle(self, event: dict, on_fetching=None, seq: Optional[int] = None, *, expedited=False) -> None:
         data = _obj(_obj(event).get("data"))
         if _obj(event).get("type") == "message.failed":  # ours did not arrive: logged, never shown to the agent
             if data.get("projectId") == self._project_id:
@@ -920,6 +931,7 @@ class Photon2Adapter(BasePlatformAdapter):
             return
         msg, sender, text, attachments = hit
         msg_id = msg["id"]
+        stop = not attachments and _first_word(text) == "/stop"
         if self._dedup.contains(msg_id):
             return
         space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
@@ -968,6 +980,9 @@ class Photon2Adapter(BasePlatformAdapter):
                 notes.append("[The user sent an attachment, but it could not be downloaded. Ask them to resend it.]")
         if notes and not media and not MORE_NOTE.sub("", text):
             extra["allow_gateway_control"] = False  # only our own words: they must not answer a prompt
+        # Overtaken by a /stop or /deny: literal text only. An older /stop stays one, it cannot grant anything.
+        if seq is not None and seq < self._overtaken.get(space, 0) and not stop:
+            extra["allow_gateway_control"] = False
         text = "\n".join(x for x in (text, *notes) if x)
         # The host's convention is the first file's kind. Voice wins: under DOCUMENT it would never be transcribed.
         kinds = [kind for _, _, kind in media]
@@ -990,7 +1005,7 @@ class Photon2Adapter(BasePlatformAdapter):
         try:
             await self.handle_message(inbound)
         except asyncio.CancelledError:
-            if inbound.text.lstrip().startswith("/"):
+            if inbound.allow_gateway_control and inbound.text.lstrip().startswith("/"):
                 return  # spent: a repeated /approve could approve something unseen, a lost command is resent
             self._dedup.discard(msg_id)  # anything else stays replayable
             raise

@@ -1316,3 +1316,108 @@ def test_later_parts_get_more_attempts(tmp_path, monkeypatch):
                 assert not (await ad.send("s", "x")).success and len(sent) == 3  # the first part as before
 
     asyncio.run(run())
+
+
+def _text(msg_id, body, space=None):
+    ev = event(msg_id, content={"type": "text", "text": body})
+    if space:
+        ev["data"]["object"]["space"]["id"] = space
+    return ev
+
+
+def _photo(msg_id="photo"):
+    return event(msg_id, content={"type": "attachment", "attachmentId": "a"})
+
+
+def _behind_download(tmp_path, monkeypatch, scenario):
+    """Run ``scenario(ad, got, release, connect)``: downloads hang until ``release``; ``got`` is (id, has control)."""
+    got = []
+
+    async def capture(ev):
+        got.append((ev.message_id, ev.allow_gateway_control))
+
+    async def run():
+        release = asyncio.Event()
+
+        async def content(request):
+            await release.wait()
+            return web.Response(body=b"%PDF", content_type="application/pdf")
+
+        async with TestServer(_files(("attachments/{id}/content", content))) as server:
+            ad = _running(tmp_path, monkeypatch, capture, [])
+            ad._host = str(server.make_url("")).rstrip("/")
+
+            async def connect(*deliveries):
+                class Stream(FakeSio):
+                    async def emit(self, name, data, callback=None):
+                        callback({"ok": True, "apiVersion": data["apiVersion"]})
+                        for seq, ev in deliveries:
+                            self.h["delivery"](ev, {"seq": seq})
+                        drop.append(self.h["disconnect"])
+                drop = []
+                ad._sio_factory = Stream
+                session = asyncio.create_task(ad._stream_session())
+                await asyncio.sleep(0.1)
+                return session, drop[0]
+
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await scenario(ad, got, release, connect)
+
+    asyncio.run(run())
+
+
+def test_overtaken_messages_lose_control(tmp_path, monkeypatch):
+    async def scenario(ad, got, release, connect):
+        session, drop = await connect((1, _photo()), (2, _text("approve", "/approve")),
+                                      (3, _text("other", "/approve", "pho_spc_other")), (4, _text("deny", "/deny")),
+                                      (5, _text("later", "/approve")))
+        assert got == [("deny", True)]
+        release.set()
+        await asyncio.sleep(0.2)
+        assert got == [("deny", True), ("photo", False), ("approve", False), ("other", True), ("later", True)]
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_overtaken_messages_stay_literal_after_a_drop(tmp_path, monkeypatch):
+    queued = (2, _text("approve", "/approve")), (3, _text("deny", "/deny"))
+
+    async def scenario(ad, got, release, connect):
+        session, drop = await connect((1, _photo()), *queued)
+        drop()
+        release.set()
+        await asyncio.wait_for(session, 2)
+        assert got == [("deny", True), ("photo", False)] and ad._state.cursor == 1
+        session, drop = await connect(*queued)  # the replay
+        assert got[2:] == [("approve", False)] and ad._state.cursor == 3
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_handled_command_is_not_run_again_by_a_later_download(tmp_path, monkeypatch):
+    async def scenario(ad, got, release, connect):
+        session, drop = await connect((1, _text("stop", "/stop")), (2, _photo()))
+        release.set()
+        await asyncio.sleep(0.2)
+        assert got == [("stop", True), ("photo", True)]
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_cancelled_literal_command_stays_replayable(tmp_path, monkeypatch):
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._overtaken["pho_spc_" + PHONE] = 9
+
+    async def handle(ev):
+        raise asyncio.CancelledError
+
+    async def run():
+        ad.handle_message = handle
+        with pytest.raises(asyncio.CancelledError):
+            await ad._handle(_text("lit", "/approve"), None, 2)
+        assert not ad._dedup.contains("lit")
+
+    asyncio.run(run())
