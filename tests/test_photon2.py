@@ -238,6 +238,21 @@ def test_malformed_and_failed_events(tmp_path, monkeypatch):
     assert calls == ["poison", "poison", "poison", "next"] and ad._state.cursor == 3
 
 
+@pytest.mark.parametrize("host", ["http://api.photon.codes", "ftp://localhost", "http://localhost@evil.test", "https://"])
+def test_insecure_host_refused(tmp_path, monkeypatch, host):
+    ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=host)
+    mod._State(mod._state_path(), PROJECT).save()
+    ad._state.routes = {PHONE: {"space": "s", "agent": "a"}}
+    ad._state.save()
+
+    async def run():
+        assert await ad.connect() is False
+        assert ad.has_fatal_error and not ad.fatal_error_retryable
+        assert "https" in (await mod._standalone_send(PlatformConfig(), PHONE, "x"))["error"]
+
+    asyncio.run(run())
+
+
 def test_unrouted_send_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)

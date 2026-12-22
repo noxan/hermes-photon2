@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 try:
     import aiohttp
@@ -142,6 +143,16 @@ def _host(extra: Optional[dict] = None) -> str:
     return ((extra or {}).get("api_host") or get_scoped_secret("PHOTON2_API_HOST", "") or DEFAULT_HOST).rstrip("/")
 
 
+def _secure_host(host: str) -> bool:
+    """The API key goes with every request: https only, plain http just for a local server."""
+    try:
+        url = urlsplit(host)
+        name = url.hostname
+    except ValueError:
+        return False
+    return bool(name) and (url.scheme == "https" or (url.scheme == "http" and name in ("localhost", "127.0.0.1", "::1")))
+
+
 def _state_path() -> Path:
     return get_hermes_home() / "photon2-state.json"
 
@@ -180,7 +191,7 @@ async def _post_message(session, host, project_id, key, route, text, *, reply_to
     headers = {"Authorization": f"Bearer {key}", "Idempotency-Key": idem or f"send:{uuid.uuid4().hex}"}
     try:
         async with session.post(f"{host}/v1/projects/{project_id}/messages", json=body, headers=headers,
-                                timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                                allow_redirects=False, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             if resp.status < 300:
                 try:
                     return SendResult(success=True, message_id=(await resp.json()).get("id"))
@@ -255,6 +266,10 @@ class Photon2Adapter(BasePlatformAdapter):
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not (DEPS_AVAILABLE and self._project_id and self._key):
             logger.warning("[%s] python-socketio/aiohttp or credentials missing", self.name)
+            return False
+        if not _secure_host(self._host):
+            self._set_fatal_error("photon2_insecure_host", "PHOTON2_API_HOST must be https (http only on loopback)",
+                                  retryable=False)
             return False
         if not self._allow:
             logger.warning("[%s] PHOTON2_ALLOWED_USERS has no usable entry: every message will be dropped", self.name)
@@ -456,8 +471,11 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     route = _State(_state_path(), project_id).route(chat_id)
     if route is None:
         return send_error("photon2 standalone send: no route, the recipient must text the line first")
+    host = _host(getattr(pconfig, "extra", None))
+    if not _secure_host(host):
+        return send_error("photon2 standalone send: PHOTON2_API_HOST must be https (http only on loopback)")
     async with aiohttp.ClientSession() as session:
-        res = await _post_message(session, _host(getattr(pconfig, "extra", None)), project_id, key, route,
+        res = await _post_message(session, host, project_id, key, route,
                                  to_plain(message))
     if not res.success:
         return send_error(f"photon2 send failed: {res.error}")
