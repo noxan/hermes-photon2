@@ -816,6 +816,7 @@ def test_tapback(tmp_path, monkeypatch):
     asyncio.run(run())
     assert calls == ["gone", "theirs", "elsewhere", "ours", "broken", "broken"]
     ours, unknown = got
+    assert not ours.allow_gateway_control and not unknown.allow_gateway_control
     assert ours.text == "[Tapback: 👍 on your message]" and ours.message_type == mod.MessageType.TEXT
     assert (ours.reply_to_message_id, ours.reply_to_is_own_message, ours.reply_anchor_override) == ("ours", True, "")
     assert ours.reply_to_text.startswith("Ship it?") and len(ours.reply_to_text) == mod.QUOTE_MAX
@@ -1136,5 +1137,26 @@ def test_download_does_not_follow_redirects(tmp_path, monkeypatch):
             async with mod.aiohttp.ClientSession() as ad._session:
                 await ad._handle(event("r1", content={"type": "attachment", "attachmentId": "a"}))
             assert followed == [] and not got[0].media_urls and "could not be downloaded" in got[0].text
+
+    asyncio.run(run())
+
+
+def test_only_the_users_words_control(tmp_path, monkeypatch):
+    got = []
+
+    async def capture(ev):
+        got.append(ev)
+
+    async def run():
+        async with TestServer(_files()) as server:  # every lookup and download is a 404
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad.handle_message = capture
+            lost = {"type": "attachment", "attachmentId": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await ad._handle(event("n1", content=lost))
+                await ad._handle(event("n2", content={"type": "voice", "attachmentId": "a"}))
+                await ad._handle(event("n3", content={"type": "group", "parts": [{"type": "text", "text": "yes"}, lost]}))
+                await ad._handle(event("n4"))
+        assert [getattr(e, "allow_gateway_control", True) for e in got] == [False, False, True, True]
 
     asyncio.run(run())
