@@ -886,6 +886,12 @@ class Photon2Adapter(BasePlatformAdapter):
             logger.error("[%s] command handling failed: %s", self.name, type(task.exception()).__name__)
 
     async def _handle(self, event: dict, on_fetching=None) -> None:
+        data = _obj(_obj(event).get("data"))
+        if _obj(event).get("type") == "message.failed":  # ours did not arrive: logged, never shown to the agent
+            if data.get("projectId") == self._project_id:
+                failure = _obj(_obj(data.get("object")).get("failure"))
+                logger.warning("[%s] a message was not delivered: %s", self.name, _tag(failure.get("code")))
+            return
         try:
             hit = screen_event(event, project_id=self._project_id, allowlist=self._allow, recipient=self._recipient)
         except Exception as e:  # malformed input must never block the stream
