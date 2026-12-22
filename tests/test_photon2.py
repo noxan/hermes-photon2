@@ -152,8 +152,8 @@ def test_stream_and_reply(tmp_path, monkeypatch):
             h1, b1 = sent[0]
             assert h1["Authorization"] == "Bearer pho_sk_x" and h1["Idempotency-Key"].startswith("send:")
             assert b1 == {"spaceId": "pho_spc_me@example.com", "senderId": "pho_usr_agent", "parentMessageId": "m1",
-                          "content": {"type": "text", "format": "plain", "text": "ok"}}
-            assert sent[1][1]["content"]["text"] == "Yes https://x.com/a, docs\nhttps://y.z/b"
+                          "content": {"type": "text", "format": "markdown", "text": "ok"}}
+            assert sent[1][1]["content"]["text"] == "**Yes** https://x.com/a, docs\nhttps://y.z/b"
             assert sent[1][0]["Idempotency-Key"] != h1["Idempotency-Key"]  # one key per logical message
 
             # cursor + routes survive a restart; resubscribe resumes from the saved cursor
@@ -701,5 +701,53 @@ def test_transcode(tmp_path):
         os.unlink(out)
         wav.write_bytes(b"not audio")
         assert await mod._to_m4a(str(wav)) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text,markdown,plain", [
+    ("**b** _i_ ~~s~~\n- [docs](https://a.io/x)", "**b** _i_ ~~s~~\n- docs\nhttps://a.io/x", None),
+    ("see ([a.io](https://a.io/p_q))", "see https://a.io/p_q", "see https://a.io/p_q"),
+    ("[https://a.io](https://a.io) [w](https://w.org/A_(b))", "https://a.io w\nhttps://w.org/A_(b)", None),
+    ("**[site](https://a.io/_next_/*x*/y)**", "**site\nhttps://a.io/_next_/*x*/y**", None),
+    ("hi [Bo](mention:+15551234567), [m](mailto:a@b.co)", "hi Bo, m", "hi Bo, m"),
+    ("`[x](https://a.io)` and ```\n[y](mention:z)\n```", "`[x](https://a.io)` and ```\n[y](mention:z)\n```", None),
+    ("[`ls` docs](https://a.io)", "`ls` docs\nhttps://a.io", "ls docs\nhttps://a.io"),
+])
+def test_links(text, markdown, plain):
+    assert mod.to_markdown(text) == markdown
+    if plain:
+        assert mod.to_plain(text) == plain
+
+
+def test_urls_survive_and_rejected_markdown(tmp_path, monkeypatch):
+    for url in ("https://a.io/_next_/x", "https://a.io/*x*", "https://a.io/a_b_", "https://a.io/~me/~you"):
+        assert url.rstrip("_") in mod.to_plain(f"**go** {url}")
+        assert mod._needs_plain(f"go {url}")
+    assert not mod._needs_plain("**https://a.io/x** __https://a.io__ `https://a.io/_x_`")
+    assert mod._needs_plain("[a [b [c]]](mention:+15551234567)")
+    sent, script = [], []
+
+    async def run():
+        async with TestServer(_media_api(sent, script)) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                for code in ("INVALID_CONTENT", "UNSUPPORTED_CONTENT", "VALIDATION_FAILED"):
+                    sent.clear()
+                    script[:] = [("send", 422, code)]
+                    assert (await ad.send("s", "**hi**", reply_to="in")).success
+                    bodies = [json.loads(b) for _, _, b in sent]
+                    assert [(b["content"]["format"], b["content"]["text"]) for b in bodies] == [
+                        ("markdown", "**hi**"), ("plain", "hi")]
+                    assert sent[0][1]["Idempotency-Key"] != sent[1][1]["Idempotency-Key"]
+                    assert bodies[1]["parentMessageId"] == "in"
+                sent.clear()
+                script[:] = [("send", 422, "INVALID_CONTENT")] * 2
+                assert not (await ad.send("s", "**hi**")).success and len(sent) == 2  # plain is tried once
+                sent.clear()
+                assert (await ad.send("s", "**see** https://a.io/_x_")).success
+                assert json.loads(sent[0][2])["content"] == {
+                    "type": "text", "format": "plain", "text": "see https://a.io/_x"  + "_"}
 
     asyncio.run(run())
