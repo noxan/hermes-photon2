@@ -1166,6 +1166,7 @@ def register(ctx) -> None:
         allowed_users_env="PHOTON2_ALLOWED_USERS",
         allowlist_suppresses_pairing=True,  # strangers get silence, not a pairing code
         max_message_length=MAX_MESSAGE_LENGTH, emoji="💬",
+        display_tier="low",  # no edit API: no tool progress or interim messages piling up in the chat
         pii_safe=True,  # phone numbers / emails: redact session descriptions before they reach the LLM
         platform_hint=(
             "You are chatting over iMessage. Bold, italic, strikethrough and lists render; avoid headings and tables. "
