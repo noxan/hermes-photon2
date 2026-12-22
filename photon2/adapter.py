@@ -1,4 +1,4 @@
-"""Photon 2.0 iMessage adapter (text, voice messages and attachments, both ways): Socket.IO event stream in, REST sendMessage out.
+"""Photon 2.0 iMessage adapter (markdown text, voice messages and attachments, both ways): Socket.IO event stream in, REST sendMessage out.
 
 Env (profile-scoped): PHOTON2_PROJECT_ID, PHOTON2_API_KEY, PHOTON2_ALLOWED_USERS (E.164 and/or emails),
 PHOTON2_HOME_CHANNEL (+ _NAME), PHOTON2_RECIPIENT (optional agent handle), PHOTON2_API_HOST.
@@ -65,6 +65,7 @@ DISPATCH_ATTEMPTS = 3
 SEND_ATTEMPTS = 3
 SEND_RETRY_DELAY = 1
 SEND_RETRY_AFTER_CAP = 30  # longest Retry-After slept inside a send
+REJECTED_MARKDOWN = {f"HTTP 422 {code}" for code in ("INVALID_CONTENT", "UNSUPPORTED_CONTENT", "VALIDATION_FAILED")}
 
 
 class _Fatal(Exception):
@@ -170,10 +171,47 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     return msg, canonical, "\n".join(texts), attachments
 
 
+_URL = r"(?i:https?)://(?:[^\s()<>\[\]`\"\x00]|\([^\s()<>\[\]`\"\x00]*\))+(?<![*~_.,;:!?'])"  # a bare URL
+_TARGET = r"(?:[^\s()<>]|\([^\s()<>]*\))+"  # a link target, one level of parentheses
+_LABEL = r"(?:[^\[\]]|\[[^\[\]]*\])+"
+_CODE = r"(?<!`)(?P<tick>`+)(?!`).*?(?<!`)(?P=tick)(?!`)"  # code spans and closed fences
+_LINK_OR_CODE = re.compile(
+    rf"(?P<code>{_CODE})|\(\[{_LABEL}\]\((?P<cite>(?i:https?)://{_TARGET})\)\)"
+    rf"|\[(?P<label>{_LABEL})\]\(\s*<?(?P<url>{_TARGET})>?(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)", re.DOTALL)
+
+
+def _bare_link(m: re.Match) -> str:
+    if m["code"] or m["cite"]:  # code is literal; "([site](url))" citations become the url
+        return m["code"] or m["cite"]
+    label = to_markdown(m["label"])
+    if not re.match(r"(?i)https?://", m["url"]):  # "[Name](mention:...)" would mention someone
+        return label
+    return m["url"] if label.strip() == m["url"] else f"{label.strip()}\n{m['url']}"
+
+
+def to_markdown(text: str) -> str:
+    """iMessage markdown with every link as a bare URL; non-http targets keep only their label."""
+    return _LINK_OR_CODE.sub(_bare_link, text)
+
+
 def to_plain(text: str) -> str:
     """Markdown -> plain text. iMessage auto-links bare URLs only, so links keep their target."""
-    text = re.sub(r"\(\[[^\]]+\]\((https?://[^)\s]+)\)\)", r"\1", text)  # "([site](url))" citations -> url
-    return strip_markdown(text, keep_link_targets=True)
+    text = to_markdown(re.sub(r"```[a-zA-Z0-9_+-]*\n?|`", "", text.replace("\x00", "")))
+    urls: list = []
+
+    def hold(m):  # "_" and "*" in a URL are not emphasis
+        urls.append(m[0])
+        return f"\x00{len(urls) - 1}\x00"
+
+    text = strip_markdown(re.sub(_URL, hold, text), keep_link_targets=True)
+    return re.sub("\x00([0-9]+)\x00", lambda m: urls[int(m[1])], text)
+
+
+def _needs_plain(text: str) -> bool:
+    """Whether a markdown parser could damage a URL, or a mention link survived the rewrite."""
+    prose = re.sub(_CODE, "", text, flags=re.DOTALL)
+    return (any(re.search(r"[_*~]", url) for url in re.findall(_URL, prose))
+            or bool(re.search(r"(?i)\]\s*[(:]\s*<?\s*mention:", prose)))
 
 
 def _creds() -> tuple:
@@ -292,13 +330,20 @@ async def _post_message(session, host, project_id, key, route, content: dict, *,
 
 
 async def _send_text(session, host, project_id, key, route, text, *, reply_to=None) -> SendResult:
-    """Plain text, split to the API's limit and sent in order."""
+    """Markdown from ``to_markdown``, split to the API's limit and sent in order."""
     if not text.strip():
         return SendResult(success=False, error="empty message")
     ids: list = []
+
+    async def post(chunk, plain, parent):
+        content = {"type": "text", "format": "plain" if plain else "markdown", "text": to_plain(chunk) if plain else chunk}
+        return await _post_message(session, host, project_id, key, route, content, reply_to=parent)
+
     for i, chunk in enumerate(BasePlatformAdapter.truncate_message(text, MAX_MESSAGE_LENGTH)):
-        res = await _post_message(session, host, project_id, key, route,
-                                  {"type": "text", "format": "plain", "text": chunk}, reply_to=None if i else reply_to)
+        parent, plain = None if i else reply_to, _needs_plain(chunk)
+        res = await post(chunk, plain, parent)
+        if not plain and res.error in REJECTED_MARKDOWN:  # nothing was accepted: once more, as plain text
+            res = await post(chunk, True, parent)
         if not res.success:
             if i:  # the head is visible: it must not be sent again
                 res.retryable, res.retry_after, res.raw_response = False, None, {"partial_overflow": True}
@@ -823,7 +868,7 @@ class Photon2Adapter(BasePlatformAdapter):
             await self._set_typing(chat_id, False)
 
     def format_message(self, content: str) -> str:
-        return to_plain(content)
+        return to_markdown(content)
 
     async def get_chat_info(self, chat_id: str) -> dict:
         return {"name": chat_id, "type": "dm"}
@@ -853,7 +898,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     text, last, errors = bool(message.strip()), None, []
     async with aiohttp.ClientSession() as session:
         if text or not media:
-            last = await _send_text(session, host, project_id, key, route, to_plain(message))
+            last = await _send_text(session, host, project_id, key, route, to_markdown(message))
             if not last.success:
                 return send_error(f"photon2 send failed: {last.error}")
         for path, is_voice in media:
@@ -888,6 +933,7 @@ def register(ctx) -> None:
         max_message_length=MAX_MESSAGE_LENGTH, emoji="💬",
         pii_safe=True,  # phone numbers / emails: redact session descriptions before they reach the LLM
         platform_hint=(
-            "You are chatting over iMessage. Plain text only, no markdown. Keep replies short and conversational. "
+            "You are chatting over iMessage. Bold, italic, strikethrough and lists render; avoid headings and tables. "
+            "Write links as bare URLs. Keep replies short and conversational. "
             "To send a file, include MEDIA:/absolute/path/to/file in your reply."
         ))
