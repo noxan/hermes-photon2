@@ -8,7 +8,6 @@ Never logs keys, message text, handles or names.
 import asyncio
 import json
 import logging
-import os
 import random
 import re
 import uuid
@@ -33,6 +32,7 @@ from gateway.platforms.media_cache import cache_media_bytes
 from gateway.platforms.helpers import MessageDeduplicator, strip_markdown
 from gateway.platforms.send_targets import parse_nonempty
 from hermes_constants import get_hermes_home
+from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
@@ -165,16 +165,26 @@ class _State:
         self.cursor, self.routes = 0, {}
         try:
             d = json.loads(path.read_text())
+            if not isinstance(d, dict):
+                raise ValueError("not an object")
             if d.get("projectId") == project_id:
-                self.cursor, self.routes = int(d.get("cursor", 0)), dict(d.get("routes", {}))
-        except (OSError, ValueError, TypeError):
+                cursor, routes = d.get("cursor", 0), d.get("routes", {})
+                if type(cursor) is not int or cursor < 0 or not isinstance(routes, dict):
+                    raise ValueError("bad cursor or routes")
+                self.cursor = cursor
+                self.routes = {k: v for k, v in routes.items()
+                               if k and isinstance(v, dict) and _str(v.get("space")) and _str(v.get("agent"))}
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError, RecursionError) as e:
+            logger.warning("photon2 state unreadable (%s): starting fresh", type(e).__name__)
 
     def save(self) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"projectId": self.project_id, "cursor": self.cursor, "routes": self.routes}))
-        os.chmod(tmp, 0o600)
-        tmp.replace(self.path)
+        try:  # a full disk must not kill the worker or the ack callback; the in-memory cursor still advances
+            atomic_json_write(self.path, {"projectId": self.project_id, "cursor": self.cursor, "routes": self.routes},
+                              indent=None, mode=0o600)
+        except OSError as e:
+            logger.warning("photon2 state save failed: %s", type(e).__name__)
 
     def route(self, target: str) -> Optional[dict]:
         handle = normalize_handle(target)
