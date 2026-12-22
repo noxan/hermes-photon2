@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 import wave
 from pathlib import Path
 
@@ -1017,5 +1018,52 @@ def test_cancelled_command_is_spent(tmp_path, monkeypatch, text, kept):
         except asyncio.CancelledError:
             pass
         assert ad._dedup.contains("c1") is kept
+
+    asyncio.run(run())
+
+
+def _files(*routes):
+    app = web.Application()
+    for path, handler in routes:
+        app.router.add_get(f"/v1/projects/{PROJECT}/{path}", handler)
+    return app
+
+
+def test_download_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "FETCH_DEADLINE", 0.3, raising=False)
+    monkeypatch.setattr(mod, "FETCH_RETRY_DELAY", 0.1)
+    cache = mod.cache_media_bytes
+
+    def slow_cache(*a, **k):
+        time.sleep(0.4)  # past the deadline: the bytes are here, so the file is kept
+        return cache(*a, **k)
+    monkeypatch.setattr(mod, "cache_media_bytes", slow_cache)
+
+    async def content(request):
+        if request.match_info["id"] == "ok":
+            return web.Response(body=b"%PDF", content_type="application/pdf")
+        if request.match_info["id"] == "busy":
+            return web.Response(status=409)
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        for _ in range(40):
+            await resp.write(b"x")
+            await asyncio.sleep(0.05)
+        return resp
+
+    async def run():
+        async with TestServer(_files(("attachments/{id}/content", content))) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            got = []
+
+            async def capture(ev):
+                got.append(ev)
+            ad.handle_message = capture
+            parts = [{"type": "attachment", "attachmentId": x} for x in ("ok", "drip", "busy")]
+            async with mod.aiohttp.ClientSession() as ad._session:
+                started = time.monotonic()
+                await ad._handle(event("d1", content={"type": "group", "parts": parts}))
+                assert time.monotonic() - started < 1.5
+            assert len(got[0].media_urls) == 1 and got[0].text.count("could not be downloaded") == 2
 
     asyncio.run(run())

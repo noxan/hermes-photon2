@@ -60,6 +60,7 @@ MEDIA_MAX_BYTES = 100 * 1024 * 1024  # all downloads of one inbound message toge
 MAX_ATTACHMENTS = 10
 FETCH_ATTEMPTS = 4
 FETCH_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
+FETCH_DEADLINE = 120  # all downloads of one inbound message together, retries included
 UPLOAD_MAX_BYTES = 100_000_000
 UPLOAD_MIN_RATE = 256 * 1024  # bytes per second, for the upload timeout
 TRANSCODE_TIMEOUT = 60
@@ -526,20 +527,27 @@ def _cache_attachment(data: bytes, mime: str, voice: bool, name: str) -> tuple:
         return path, "application/octet-stream"
 
 
-async def _fetch(session, host, project_id, key, attachment_id, voice, budget: list) -> Optional[tuple]:
+async def _fetch(session, host, project_id, key, attachment_id, voice, budget: list,
+                 deadline: float) -> Optional[tuple]:
     """Download one attachment into Hermes' media cache. Returns (path, mime), or None once it is given up on.
 
-    ``budget`` holds the bytes the whole message may still take; concurrent downloads share it.
+    ``budget`` holds the bytes the whole message may still take; concurrent downloads share it. ``deadline``
+    (monotonic) bounds the network only: a file that has arrived is always cached.
     """
     url = f"{host}/v1/projects/{project_id}/attachments/{attachment_id}/content"
     what = "voice" if voice else "attachment"
     for attempt in range(FETCH_ATTEMPTS):
         if attempt:
+            if deadline - time.monotonic() <= FETCH_RETRY_DELAY:
+                break
             await asyncio.sleep(FETCH_RETRY_DELAY)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
         size, kept = 0, False
         try:
             async with session.get(url, headers={"Authorization": f"Bearer {key}"},
-                                   timeout=aiohttp.ClientTimeout(total=60 if voice else 300)) as resp:
+                                   timeout=aiohttp.ClientTimeout(total=min(left, 60) if voice else left)) as resp:
                 if resp.status == 200:
                     data = bytearray()
                     async for chunk in resp.content.iter_chunked(65536):
@@ -863,9 +871,9 @@ class Photon2Adapter(BasePlatformAdapter):
             self._read_tasks.add(task)
             task.add_done_callback(self._read_tasks.discard)
         # Before the dedup mark: a disconnect mid-download must leave the event replayable.
-        budget = [MEDIA_MAX_BYTES]
+        budget, deadline = [MEDIA_MAX_BYTES], time.monotonic() + FETCH_DEADLINE
         fetched = await asyncio.gather(*(
-            _fetch(self._session, self._host, self._project_id, self._key, attachment_id, voice, budget)
+            _fetch(self._session, self._host, self._project_id, self._key, attachment_id, voice, budget, deadline)
             for attachment_id, voice in attachments))
         media, notes = [], []
         for result, (_, voice) in zip(fetched, attachments):
