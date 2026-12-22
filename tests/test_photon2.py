@@ -200,6 +200,44 @@ def test_voice(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def _adapter(tmp_path, monkeypatch, **env):
+    env = {"HERMES_HOME": str(tmp_path), "PHOTON2_PROJECT_ID": PROJECT, "PHOTON2_API_KEY": "pho_sk_x",
+           "PHOTON2_ALLOWED_USERS": PHONE, **env}
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    return mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+
+
+def test_malformed_and_failed_events(tmp_path, monkeypatch):
+    def with_object(**over):
+        ev = event()
+        ev["data"]["object"].update(over)
+        return ev
+    bad = [["x"], "x", None, {"type": "message.received", "data": [1]}, with_object(id=None), with_object(space="s"),
+           with_object(space={"platform": "imessage", "kind": "direct"}), with_object(sentBy="x"),
+           with_object(receivedBy={"platform": "imessage", "kind": "agent"}),
+           with_object(content={"type": "text", "text": 5}), with_object(content={"type": "voice", "attachmentId": 5}),
+           with_object(content={"type": "attachment", "metadata": 5})]
+    assert [mod.screen_event(e, project_id=PROJECT, allowlist=ALLOW) for e in bad] == [None] * len(bad)
+    ad = _adapter(tmp_path, monkeypatch)
+    calls = []
+
+    async def handle(ev):
+        calls.append(ev.message_id)
+        if ev.message_id == "poison":
+            raise RuntimeError("boom")
+
+    async def run():
+        ad.handle_message = handle
+        FakeSio.script = [(1, ["x"]), (2, event("poison")), (3, event("next"))]
+        for _ in range(3):
+            await ad._stream_session()
+
+    asyncio.run(run())
+    # a failed handoff is released from dedup, retried, and skipped after 3 attempts
+    assert calls == ["poison", "poison", "poison", "next"] and ad._state.cursor == 3
+
+
 def test_unrouted_send_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
