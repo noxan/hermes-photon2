@@ -64,6 +64,17 @@ def test_recipient_filter():
     assert mod.screen_event(event(), project_id=PROJECT, allowlist=ALLOW, recipient=AGENT["handle"])
 
 
+@pytest.mark.parametrize("entry", ["*", "me", "rick.example.com", "+12"])
+def test_non_handle_entry_admits_nobody(entry):
+    allow = mod.parse_allowlist(f"{entry}, {PHONE}")
+    assert list(allow.values()) == [PHONE]
+    for handle in (None, "", "unknown", "stranger", 5):
+        assert mod.screen_event(event() | {"data": {"projectId": PROJECT, "object": {
+            **event()["data"]["object"], "sentBy": {**event()["data"]["object"]["sentBy"], "handle": handle}}}},
+            project_id=PROJECT, allowlist=allow) is None
+    assert mod.normalize_handle("+1 (555) 123-4567") == PHONE
+
+
 class FakeSio:
     """Delivers a scripted stream right after the subscribe ack, then disconnects."""
     script: list = []

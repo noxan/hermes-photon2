@@ -51,20 +51,28 @@ class _Fatal(Exception):
 
 
 def normalize_handle(raw: str) -> str:
-    """Emails compare case-insensitively; phone numbers keep only a leading + and digits."""
-    raw = (raw or "").strip()
-    if "@" in raw:
+    """Email (lowercased) or phone number (digits, optional +). "" for anything else, which must never match."""
+    raw = raw.strip() if isinstance(raw, str) else ""
+    if re.fullmatch(r"[^@\s]+@[^@\s]+", raw):
         return raw.lower()
-    return ("+" if raw.startswith("+") else "") + re.sub(r"\D", "", raw)
+    digits = re.sub(r"[ ().-]", "", raw)
+    return digits if re.fullmatch(r"\+?[0-9]{7,15}", digits) else ""
 
 
 def parse_allowlist(raw: str) -> Dict[str, str]:
     """normalized handle -> the entry as written (what the gateway's own allowlist compares against)."""
     out: Dict[str, str] = {}
+    ignored = 0
     for part in (raw or "").split(","):
         part = part.strip()
         if part:
-            out[normalize_handle(part)] = part
+            handle = normalize_handle(part)
+            if handle:
+                out[handle] = part
+            else:
+                ignored += 1
+    if ignored:
+        logger.warning("photon2: ignored %d allowlist entries that are not an email or phone number", ignored)
     return out
 
 
@@ -90,9 +98,12 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
         return None
     if space.get("kind") != "direct":
         return None
-    if recipient and normalize_handle(received_by.get("handle", "")) != normalize_handle(recipient):
-        return None
-    canonical = allowlist.get(normalize_handle(sent_by.get("handle", "")))
+    if recipient:
+        wanted = normalize_handle(recipient)
+        if not wanted or normalize_handle(received_by.get("handle", "")) != wanted:
+            return None
+    handle = normalize_handle(sent_by.get("handle", ""))
+    canonical = allowlist.get(handle) if handle else None
     if canonical is None:
         return None
     content = msg.get("content") or {}
@@ -144,7 +155,8 @@ class _State:
         tmp.replace(self.path)
 
     def route(self, target: str) -> Optional[dict]:
-        return self.routes.get(target) or self.routes.get(normalize_handle(target))
+        handle = normalize_handle(target)
+        return (self.routes.get(target) if target else None) or (self.routes.get(handle) if handle else None)
 
 
 async def _post_message(session, host, project_id, key, route, text, *, reply_to=None, idem=None) -> SendResult:
@@ -233,7 +245,9 @@ class Photon2Adapter(BasePlatformAdapter):
             logger.warning("[%s] python-socketio/aiohttp or credentials missing", self.name)
             return False
         if not self._allow:
-            logger.warning("[%s] PHOTON2_ALLOWED_USERS is empty: every message will be dropped", self.name)
+            logger.warning("[%s] PHOTON2_ALLOWED_USERS has no usable entry: every message will be dropped", self.name)
+        if self._recipient and not normalize_handle(self._recipient):
+            logger.warning("[%s] PHOTON2_RECIPIENT is not an email or phone number: every message will be dropped", self.name)
         self._session = aiohttp.ClientSession()
         self._task = asyncio.create_task(self._run())
         self._mark_connected()
