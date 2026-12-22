@@ -1,0 +1,42 @@
+name: photon2
+label: iMessage via Photon 2.0
+kind: platform
+version: 0.1.0
+description: >
+  Photon 2.0 (api.photon.codes) iMessage gateway adapter, text only. Inbound over the project's
+  Socket.IO event stream (no webhook, no public URL), outbound through the REST sendMessage API.
+  Pure Python (python-socketio + aiohttp, both already in Hermes' environment). Coexists with the
+  bundled Photon 1.0 `photon` plugin.
+author: community
+requires_env:
+  - name: PHOTON2_PROJECT_ID
+    description: "Photon 2.0 project id (pho_prj_...)"
+    prompt: "Photon 2.0 project id"
+    url: "https://app.beta.photon.codes/"
+    password: false
+  - name: PHOTON2_API_KEY
+    description: "Project API key (pho_sk_...) with project:read and project:write"
+    prompt: "Photon 2.0 project API key"
+    url: "https://app.beta.photon.codes/"
+    password: true
+  - name: PHOTON2_ALLOWED_USERS
+    description: "Comma-separated sender handles allowed to talk to the bot: E.164 numbers and/or Apple ID emails"
+    prompt: "Allowed senders (comma-separated)"
+    password: false
+optional_env:
+  - name: PHOTON2_HOME_CHANNEL
+    description: "Cron/notification target: an allowed sender handle (phone or email) that has texted the line, or a Photon space id"
+    prompt: "Home channel handle"
+    password: false
+  - name: PHOTON2_HOME_CHANNEL_NAME
+    description: "Human label for the home channel"
+    prompt: "Home channel name"
+    password: false
+  - name: PHOTON2_RECIPIENT
+    description: "Optional: only accept messages sent to this agent line handle"
+    prompt: "Agent line handle"
+    password: false
+  - name: PHOTON2_API_HOST
+    description: "Photon API host (default https://api.photon.codes)"
+    prompt: "API host"
+    password: false
