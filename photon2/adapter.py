@@ -18,7 +18,6 @@ import stat
 import tempfile
 import time
 import uuid
-from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -82,9 +81,6 @@ _PICTOGRAPH = ("(?:[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u21aa\u231a-\u23
                "\ufe0f?[\U0001f3fb-\U0001f3ff]?)")
 ONE_EMOJI = re.compile("[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f|"
                        f"{_PICTOGRAPH}(?:\u200d{_PICTOGRAPH})*")
-# message_id of the turn being run ("" = nothing to react to). The session env keeps the first message's id
-# when a queued follow-up runs inside that turn, so the processing hook is the better source.
-_ANSWERING: ContextVar[Optional[str]] = ContextVar("photon2_answering", default=None)
 SEND_ATTEMPTS = 3
 SEND_RETRY_DELAY = 1
 SEND_RETRY_AFTER_CAP = 30  # longest Retry-After slept inside a send
@@ -966,10 +962,6 @@ class Photon2Adapter(BasePlatformAdapter):
             self._dedup.discard(msg_id)
             raise
 
-    async def on_processing_start(self, event: MessageEvent) -> None:
-        tapback = event.reply_anchor_override == ""
-        _ANSWERING.set("" if tapback or event.internal else event.message_id)
-
     # -- outbound -----------------------------------------------------------
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
@@ -1107,6 +1099,15 @@ REACT_SCHEMA = {
 }
 
 
+def _turn_event():
+    """The event of the running turn, None where the host does not tell. Private, hence the guard."""
+    try:
+        from gateway.session_context import _SESSION_TURN_EVENT
+        return _SESSION_TURN_EVENT.get()
+    except (ImportError, LookupError):
+        return None
+
+
 async def _react(args: dict, **_) -> str:
     """The imessage_react tool: only ever on the message being answered."""
     def fail(why):
@@ -1117,9 +1118,14 @@ async def _react(args: dict, **_) -> str:
         return fail("only works in an iMessage (photon2) conversation")
     if len(emoji) > 32 or not ONE_EMOJI.fullmatch(emoji):
         return fail("emoji must be exactly one emoji")
-    chat, message_id = get_session_env("HERMES_SESSION_CHAT_ID"), _ANSWERING.get()
-    if message_id is None:
+    chat, event = get_session_env("HERMES_SESSION_CHAT_ID"), _turn_event()
+    if event is None:
         message_id = get_session_env("HERMES_SESSION_MESSAGE_ID")
+    elif event.internal:
+        return fail("there is no message to react to")
+    else:  # a redirect re-anchors the turn on the newest message; "" marks a tapback turn
+        anchor = event.reply_anchor_override
+        message_id = _str(anchor if anchor is not None else event.message_id)
     if not (chat and re.fullmatch(r"\w+", message_id, re.ASCII)):
         return fail("there is no message to react to")
     project_id, key = _creds()
