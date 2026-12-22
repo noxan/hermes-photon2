@@ -161,6 +161,51 @@ def test_stream_and_reply(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_typing_and_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
+    monkeypatch.setenv("PHOTON2_API_KEY", "pho_sk_x")
+    monkeypatch.setenv("PHOTON2_ALLOWED_USERS", PHONE)
+    calls = []
+
+    async def read(request):
+        calls.append(("read", request.match_info["id"], request.query["actorId"]))
+        return web.Response(status=500)  # must not affect the turn
+
+    async def post(request):
+        body = await request.json()
+        calls.append((body["spaceId"], body["senderId"], body["content"]))
+        return web.json_response({}, status=202)
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/spaces/{{id}}/read", read)
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
+        async with TestServer(app) as server:
+            monkeypatch.setenv("PHOTON2_API_HOST", str(server.make_url("")))
+            ad = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+            got = []
+
+            async def capture(ev):
+                got.append(ev)
+            ad.handle_message = capture
+            space = "pho_spc_" + PHONE
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await ad._handle(event("s1", handle="+15559999999"))  # stranger: no receipt
+                await ad._handle(event("t1"))
+                await asyncio.gather(*ad._read_tasks)
+                await ad.send_typing(space)
+                await ad.send_typing(space)  # within the refresh window
+                await ad.stop_typing(space)
+                await ad.stop_typing(space)  # already stopped
+            assert len(got) == 1
+            assert calls == [("read", space, "pho_usr_agent"),
+                             (space, "pho_usr_agent", {"type": "typing", "active": True}),
+                             (space, "pho_usr_agent", {"type": "typing", "active": False})]
+
+    asyncio.run(run())
+
+
 def test_voice(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
