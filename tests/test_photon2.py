@@ -831,8 +831,8 @@ def test_react_tool(tmp_path, monkeypatch):
         posts.append(await request.json())
         return web.json_response({"id": "pho_msg_r"}, status=202)
 
-    async def react(emoji, platform="photon2", message_id="pho_msg_1", chat=space):
-        tokens = set_session_vars(platform=platform, chat_id=chat, message_id=message_id)
+    async def react(emoji, platform="photon2", message_id="pho_msg_1", chat=space, turn_event=None):
+        tokens = set_session_vars(platform=platform, chat_id=chat, message_id=message_id, turn_event=turn_event)
         try:
             return json.loads(await mod._react({"emoji": emoji}))
         finally:
@@ -857,18 +857,24 @@ def test_react_tool(tmp_path, monkeypatch):
             assert posts[1]["content"] == {"type": "reaction", "kind": "native", "reaction": "love"}
             assert [p["content"]["reaction"] for p in posts[2:]] == good[2:]
 
-            # the turn's own message wins over the session env; a tapback turn has nothing to react to
+            # the running turn's event wins over the session env (a queued follow-up keeps the opener's id)
             got = []
 
             async def capture(ev):
                 got.append(ev)
             ad.handle_message = capture
             await ad._handle(event("pho_msg_2"))
-            await ad.on_processing_start(got[0])
-            assert await react("👍") == {"success": True} and posts[-1]["parentMessageId"] == "pho_msg_2"
-            got[0].reply_anchor_override = ""
-            await ad.on_processing_start(got[0])
-            assert "error" in await react("👍")
+            turn = got[0]
+            assert await react("👍", turn_event=turn) == {"success": True}
+            assert posts[-1]["parentMessageId"] == "pho_msg_2"
+            turn.reply_anchor_override = "pho_msg_3"  # the turn was redirected onto a newer message
+            assert await react("👍", turn_event=turn) == {"success": True}
+            assert posts[-1]["parentMessageId"] == "pho_msg_3"
+            sent = len(posts)
+            turn.reply_anchor_override = ""  # a tapback turn
+            assert "error" in await react("👍", turn_event=turn)
+            turn.reply_anchor_override, turn.internal = None, True
+            assert "error" in await react("👍", turn_event=turn) and len(posts) == sent
 
     asyncio.run(run())
 
