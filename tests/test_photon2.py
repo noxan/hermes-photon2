@@ -3,6 +3,7 @@
 Run inside a Hermes checkout's environment:  PYTHONPATH=<repo>:<hermes> python -m pytest tests -q
 """
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -251,6 +252,32 @@ def test_insecure_host_refused(tmp_path, monkeypatch, host):
         assert "https" in (await mod._standalone_send(PlatformConfig(), PHONE, "x"))["error"]
 
     asyncio.run(run())
+
+
+def test_state_file(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    head = f'{{"projectId": "{PROJECT}", '
+    for bad in ("null", "[]", "{", head + '"cursor": -1}', head + '"cursor": true}', head + '"cursor": "5"}',
+                head + '"routes": null}'):
+        path.write_text(bad)
+        state = mod._State(path, PROJECT)
+        assert (state.cursor, state.routes) == (0, {})
+    path.write_text(head + '"cursor": 5, "routes": {"a": "x"}}')
+    assert (mod._State(path, PROJECT).cursor, mod._State(path, PROJECT).routes) == (5, {})
+
+    old = os.umask(0)
+    try:
+        state.save()
+    finally:
+        os.umask(old)
+    assert path.stat().st_mode & 0o777 == 0o600 and [p.name for p in tmp_path.iterdir()] == ["state.json"]
+
+    def full(*a, **k):
+        raise OSError(28, "no space")
+    monkeypatch.setattr(mod, "atomic_json_write", full)
+    state.cursor = 9
+    state.save()
+    assert state.cursor == 9
 
 
 def test_unrouted_send_fails(tmp_path, monkeypatch):
