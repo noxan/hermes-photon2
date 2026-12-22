@@ -71,6 +71,7 @@ LOOKUP_ATTEMPTS = 2  # for the message a tapback is on
 LOOKUP_TIMEOUT = 5
 LOOKUP_MAX_BYTES = 256 * 1024
 QUOTE_MAX = 1000
+MORE_NOTE = re.compile(r"\[\d+ more attachments were not downloaded\.\]\Z")  # ours, not the user's text
 TAPBACKS = ("👍", "👎", "❓")  # the only ones that say something on their own
 # Native names: only "love" is documented, so these spellings are unverified guesses.
 NATIVE_TAPBACKS = {"like": "👍", "thumbsup": "👍", "dislike": "👎", "thumbsdown": "👎", "question": "❓",
@@ -901,6 +902,7 @@ class Photon2Adapter(BasePlatformAdapter):
             # Worded so it cannot pass for typed words, a command or a bare approval.
             text = f"[Tapback: {text} on {'your message' if target else 'an unknown message'}]"
             extra["reply_anchor_override"] = ""  # our reply must not quote the tapback itself
+            extra["allow_gateway_control"] = False  # never answers a clarify, /update prompt or approval
             if target:
                 extra.update(reply_to_message_id=parent, reply_to_text=_text_of(target) or None,
                              reply_to_is_own_message=True)
@@ -932,6 +934,8 @@ class Photon2Adapter(BasePlatformAdapter):
                 notes.append("[The user sent a voice message, but it could not be downloaded. Ask them to resend it or type it.]")
             else:
                 notes.append("[The user sent an attachment, but it could not be downloaded. Ask them to resend it.]")
+        if notes and not media and not MORE_NOTE.sub("", text):
+            extra["allow_gateway_control"] = False  # only our own words: they must not answer a prompt
         text = "\n".join(x for x in (text, *notes) if x)
         # The host's convention is the first file's kind. Voice wins: under DOCUMENT it would never be transcribed.
         kinds = [kind for _, _, kind in media]
@@ -940,7 +944,7 @@ class Photon2Adapter(BasePlatformAdapter):
         self._state.routes[space] = route
         self._state.routes[normalize_handle(sender)] = route
         source = self.build_source(chat_id=space, chat_type="dm", user_id=sender,
-                                   message_id=None if extra else msg_id)  # a tapback takes no tapback
+                                   message_id=None if msg["content"]["type"] == "reaction" else msg_id)
         try:
             ts = datetime.fromisoformat(msg["createdAt"].replace("Z", "+00:00"))
         except (KeyError, ValueError, AttributeError):
