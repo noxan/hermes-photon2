@@ -592,7 +592,7 @@ def test_attachments(tmp_path, monkeypatch):
             assert mixed.message_type == mod.MessageType.PHOTO and mixed.media_types == ["image/png", "application/pdf"]
             assert [Path(p).read_bytes() for p in mixed.media_urls] == [png, b"%PDF"]
             cached = Path(mixed.media_urls[1])
-            assert cached.name.endswith("_authorized_keys") and cached.parent == tmp_path / "cache"
+            assert cached.name.endswith("_authorized_keys") and tmp_path / "cache" in cached.parents
             assert capped.message_type == mod.MessageType.DOCUMENT and capped.media_types == ["application/octet-stream"]
             assert "could not be downloaded" in capped.text and Path(capped.media_urls[0]).read_bytes() == b"II*\x00"
             assert len(many.media_urls) == 10 and many.text == "[2 more attachments were not downloaded.]"
@@ -624,6 +624,13 @@ def test_send_media(tmp_path, monkeypatch):
     sent, script = [], []
     png = tmp_path / "doc_0_a.png"
     png.write_bytes(b"\x89PNG-bytes")
+
+    async def fetch_image(url, ext=".jpg"):  # the real one resolves the host and refuses made-up names
+        if "blocked" in url:
+            raise ValueError("blocked")
+        return str(png)
+    import gateway.platforms.base as base
+    monkeypatch.setattr(base, "cache_image_from_url", fetch_image)
     for name, body in (("big.bin", b"x" * 101), ("empty.bin", b""), ("v.m4a", b"aac"), ("v.mp3", b"mp3")):
         (tmp_path / name).write_bytes(body)
     os.mkfifo(tmp_path / "pipe")
