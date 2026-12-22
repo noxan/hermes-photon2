@@ -758,3 +758,64 @@ def test_urls_survive_and_rejected_markdown(tmp_path, monkeypatch):
                     "type": "text", "format": "plain", "text": "see https://a.io/_x"  + "_"}
 
     asyncio.run(run())
+
+
+def _tap(msg_id, reaction="👍", kind="emoji", parent="pho_msg_ours", **kw):
+    ev = event(msg_id, content={"type": "reaction", "kind": kind, "reaction": reaction}, **kw)
+    ev["data"]["object"]["parentMessageId"] = parent
+    return ev
+
+
+@pytest.mark.parametrize("reaction,kind,emoji", [
+    ("👍🏽", "emoji", "👍"), ("❓\ufe0f", "emoji", "❓"), ("thumbs_down", "native", "👎"), ("Like", "native", "👍"),
+    ("questionMark", "native", "❓"), ("❤️", "emoji", None), ("love", "native", None), ("like", "emoji", None),
+    ("👍", "image", None),
+])
+def test_screen_tapback(reaction, kind, emoji):
+    hit = mod.screen_event(_tap("r", reaction, kind), project_id=PROJECT, allowlist=ALLOW)
+    assert (hit and hit[2]) == emoji
+    for bad in (_tap("r", parent="../x"), _tap("r", parent=None),
+                event(content={"type": "group", "parts": [{"type": "reaction", "reaction": "👍"}]})):
+        assert mod.screen_event(bad, project_id=PROJECT, allowlist=ALLOW) is None
+
+
+def test_tapback(tmp_path, monkeypatch):
+    calls, got = [], []
+    space = "pho_spc_" + PHONE
+
+    async def get(request):
+        parent = request.match_info["id"]
+        calls.append(parent)
+        if parent in ("gone", "broken"):
+            raise web.HTTPNotFound() if parent == "gone" else web.HTTPServiceUnavailable()
+        return web.json_response({
+            "id": parent, "space": {"id": "pho_spc_other" if parent == "elsewhere" else space},
+            "sentBy": {"id": "pho_usr_x" if parent == "theirs" else AGENT["id"]},
+            "content": {"type": "text", "format": "plain", "text": "Ship it?" + "x" * mod.QUOTE_MAX}})
+
+    async def capture(ev):
+        got.append(ev)
+
+    async def run():
+        app = web.Application()
+        app.router.add_get(f"/v1/projects/{PROJECT}/messages/{{id}}", get)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad.handle_message = capture
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await ad._handle(_tap("r0", handle="+15559999999"))  # stranger: no request at all
+                await ad._handle(_tap("r1", "❤️"))
+                assert calls == []
+                for n, parent in enumerate(("gone", "theirs", "elsewhere", "ours", "broken")):
+                    await ad._handle(_tap(f"t{n}", parent=parent))
+                await ad._handle(_tap("t3", parent="ours"))  # duplicate
+            assert not ad._read_tasks
+
+    monkeypatch.setattr(mod, "SEND_RETRY_DELAY", 0)
+    asyncio.run(run())
+    assert calls == ["gone", "theirs", "elsewhere", "ours", "broken", "broken"]
+    ours, unknown = got
+    assert ours.text == "[Tapback: 👍 on your message]" and ours.message_type == mod.MessageType.TEXT
+    assert (ours.reply_to_message_id, ours.reply_to_is_own_message, ours.reply_anchor_override) == ("ours", True, "")
+    assert ours.reply_to_text.startswith("Ship it?") and len(ours.reply_to_text) == mod.QUOTE_MAX
+    assert unknown.text == "[Tapback: 👍 on an unknown message]" and not unknown.reply_to_text

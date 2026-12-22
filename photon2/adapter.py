@@ -1,4 +1,4 @@
-"""Photon 2.0 iMessage adapter (markdown text, voice messages and attachments, both ways): Socket.IO event stream in, REST sendMessage out.
+"""Photon 2.0 iMessage adapter (markdown text, voice messages and attachments, both ways; tapbacks): Socket.IO event stream in, REST sendMessage out.
 
 Env (profile-scoped): PHOTON2_PROJECT_ID, PHOTON2_API_KEY, PHOTON2_ALLOWED_USERS (E.164 and/or emails),
 PHOTON2_HOME_CHANNEL (+ _NAME), PHOTON2_RECIPIENT (optional agent handle), PHOTON2_API_HOST.
@@ -62,6 +62,14 @@ TRANSCODE_TIMEOUT = 60
 AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".m2a", ".wav", ".m4a", ".flac"}  # what Hermes' live route calls voice
 MIME_BY_EXT = {".m4a": "audio/mp4", ".caf": "audio/x-caf", ".heic": "image/heic"}
 DISPATCH_ATTEMPTS = 3
+LOOKUP_ATTEMPTS = 2  # for the message a tapback is on
+LOOKUP_TIMEOUT = 5
+LOOKUP_MAX_BYTES = 256 * 1024
+QUOTE_MAX = 1000
+TAPBACKS = ("👍", "👎", "❓")  # the only ones that say something on their own
+# Native names: only "love" is documented, so these spellings are unverified guesses.
+NATIVE_TAPBACKS = {"like": "👍", "thumbsup": "👍", "dislike": "👎", "thumbsdown": "👎", "question": "❓",
+                   "questionmark": "❓"}
 SEND_ATTEMPTS = 3
 SEND_RETRY_DELAY = 1
 SEND_RETRY_AFTER_CAP = 30  # longest Retry-After slept inside a send
@@ -119,10 +127,22 @@ def _str(x) -> str:
     return x if isinstance(x, str) else ""
 
 
+def _tapback(content: dict) -> str:
+    """The accepted emoji of a reaction, "" for any other (image reactions included)."""
+    kind, raw = content.get("kind", "emoji"), _str(content.get("reaction"))
+    if kind == "native":
+        raw = NATIVE_TAPBACKS.get(raw.lower().replace("_", "").replace("-", ""), raw)
+    elif kind != "emoji":
+        return ""
+    emoji = re.sub("[\ufe0e\ufe0f\U0001f3fb-\U0001f3ff]", "", raw)  # variation selectors, skin tones
+    return emoji if emoji in TAPBACKS else ""
+
+
 def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], recipient: str = "") -> Optional[tuple]:
     """Static allowlist gate. Returns (message, canonical_sender, text, [(attachment_id, is_voice)]) or None.
 
-    Text or attachments (or both, from a group message) are set. Nothing else may reach the model.
+    Text or attachments (or both, from a group message) are set; for a tapback, text is its emoji and
+    ``parentMessageId`` is valid. Nothing else may reach the model.
     """
     if not isinstance(event, dict) or event.get("type") != "message.received":
         return None
@@ -152,6 +172,10 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     if canonical is None:
         return None
     content = _obj(msg.get("content"))
+    if content.get("type") == "reaction":
+        emoji = _tapback(content)
+        parent = _str(msg.get("parentMessageId"))
+        return (msg, canonical, emoji, []) if emoji and re.fullmatch(r"\w+", parent, re.ASCII) else None
     parts = content.get("parts") if content.get("type") == "group" else [content]
     texts, attachments, extra = [], [], 0
     for part in map(_obj, parts if isinstance(parts, list) else []):
@@ -514,6 +538,41 @@ async def _fetch(session, host, project_id, key, attachment_id, voice, budget: l
     return None
 
 
+async def _get_message(session, host, project_id, key, message_id) -> Optional[dict]:
+    """The message, {} when it could not be looked up, None when it does not exist."""
+    url = f"{host}/v1/projects/{project_id}/messages/{message_id}"
+    for attempt in range(LOOKUP_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(SEND_RETRY_DELAY)
+        try:
+            async with session.get(url, headers={"Authorization": f"Bearer {key}"}, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=LOOKUP_TIMEOUT)) as resp:
+                if resp.status == 200:
+                    data = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        data += chunk
+                        if len(data) > LOOKUP_MAX_BYTES:
+                            logger.warning("photon2 message lookup: too large")
+                            return {}
+                    found = _obj(json.loads(data))
+                    return found if found.get("id") == message_id else {}
+                logger.warning("photon2 message lookup: HTTP %d", resp.status)
+                if resp.status in (404, 410):
+                    return None
+                if resp.status not in (408, 429) and resp.status < 500:
+                    break
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError) as e:
+            logger.warning("photon2 message lookup: %s", type(e).__name__)
+    return {}
+
+
+def _text_of(message: dict) -> str:
+    content = _obj(message.get("content"))
+    parts = content.get("parts") if content.get("type") == "group" else [content]
+    return "\n".join(_str(p.get("text")) for p in map(_obj, parts if isinstance(parts, list) else [])
+                     if p.get("type") == "text")[:QUOTE_MAX]
+
+
 def check_requirements() -> bool:
     return DEPS_AVAILABLE and all(_creds())
 
@@ -741,11 +800,27 @@ class Photon2Adapter(BasePlatformAdapter):
         msg_id = msg["id"]
         if self._dedup.contains(msg_id):
             return
-        task = asyncio.create_task(_signal(  # "Read" as soon as Hermes has it, without delaying the turn
-            self._session, f"{self._host}/v1/projects/{self._project_id}/spaces/{quote(msg['space']['id'], safe='')}/read", self._key,
-            params={"actorId": msg["receivedBy"]["id"]}))
-        self._read_tasks.add(task)
-        task.add_done_callback(self._read_tasks.discard)
+        space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
+        extra: Dict[str, Any] = {}
+        if msg["content"]["type"] == "reaction":  # no read receipt for a tapback
+            parent = msg["parentMessageId"]
+            target = await _get_message(self._session, self._host, self._project_id, self._key, parent)
+            if target is None or target and (_obj(target.get("space")).get("id") != space
+                                             or _obj(target.get("sentBy")).get("id") != agent):
+                logger.debug("[%s] tapback dropped: not on a message of ours here", self.name)
+                return
+            # Worded so it cannot pass for typed words, a command or a bare approval.
+            text = f"[Tapback: {text} on {'your message' if target else 'an unknown message'}]"
+            extra["reply_anchor_override"] = ""  # our reply must not quote the tapback itself
+            if target:
+                extra.update(reply_to_message_id=parent, reply_to_text=_text_of(target) or None,
+                             reply_to_is_own_message=True)
+        else:
+            task = asyncio.create_task(_signal(  # "Read" as soon as Hermes has it, without delaying the turn
+                self._session, f"{self._host}/v1/projects/{self._project_id}/spaces/{quote(space, safe='')}/read",
+                self._key, params={"actorId": agent}))
+            self._read_tasks.add(task)
+            task.add_done_callback(self._read_tasks.discard)
         # Before the dedup mark: a disconnect mid-download must leave the event replayable.
         budget = [MEDIA_MAX_BYTES]
         fetched = await asyncio.gather(*(
@@ -766,7 +841,6 @@ class Photon2Adapter(BasePlatformAdapter):
         # The host's convention is the first file's kind. Voice wins: under DOCUMENT it would never be transcribed.
         kinds = [kind for _, _, kind in media]
         message_type = MessageType.VOICE if MessageType.VOICE in kinds else (kinds or [MessageType.TEXT])[0]
-        space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
         route = {"space": space, "agent": agent}
         self._state.routes[space] = route
         self._state.routes[normalize_handle(sender)] = route
@@ -778,7 +852,7 @@ class Photon2Adapter(BasePlatformAdapter):
         inbound = MessageEvent(
             text=text, message_type=message_type, source=source, message_id=msg_id,
             media_urls=[path for path, _, _ in media], media_types=[mime for _, mime, _ in media],
-            raw_message=None, timestamp=ts)
+            raw_message=None, timestamp=ts, **extra)
         if self._dedup.is_duplicate(msg_id):  # claim
             return
         try:
@@ -918,7 +992,7 @@ def register(ctx) -> None:
     ctx.register_platform(
         name="photon2", label="iMessage (Photon 2.0)",
         adapter_factory=lambda cfg: Photon2Adapter(cfg),
-        dashboard_description="Chat with Hermes over iMessage through a Photon 2.0 project (text, voice messages, attachments, both ways).",
+        dashboard_description="Chat with Hermes over iMessage through a Photon 2.0 project (text, voice messages, attachments, both ways; tapbacks).",
         check_fn=check_requirements, validate_config=validate_config, is_connected=is_connected,
         required_env=["PHOTON2_PROJECT_ID", "PHOTON2_API_KEY", "PHOTON2_ALLOWED_USERS"],
         install_hint="python-socketio[asyncio_client] and aiohttp (already in Hermes' full environment)",
