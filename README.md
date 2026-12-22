@@ -13,10 +13,10 @@ Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (o
 | --- | --- |
 | `PHOTON2_PROJECT_ID` | `pho_prj_...` |
 | `PHOTON2_API_KEY` | `pho_sk_...` |
-| `PHOTON2_ALLOWED_USERS` | comma-separated senders: E.164 numbers and/or emails (emails case-insensitive). Empty = everything dropped |
-| `PHOTON2_HOME_CHANNEL` | cron/notification target: an allowed handle that has texted the line (or a `pho_spc_...` id) |
+| `PHOTON2_ALLOWED_USERS` | comma-separated senders: E.164 numbers and/or emails (emails case-insensitive). Other entries (`*`, names) are ignored with a warning. No usable entry = everything dropped |
+| `PHOTON2_HOME_CHANNEL` | cron/notification target: a `pho_spc_...` id (recommended: Hermes may log this value), or an allowed handle that has texted the line |
 | `PHOTON2_RECIPIENT` | optional: only accept messages sent to this agent line handle |
-| `PHOTON2_API_HOST` | optional, default `https://api.photon.codes` |
+| `PHOTON2_API_HOST` | optional, default `https://api.photon.codes`. Must be https (http only on localhost) |
 
 3. Enable the plugin: `plugins: {enabled: [photon2]}` in `config.yaml` (user plugins are opt-in).
 
@@ -24,9 +24,10 @@ Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (o
 
 - Static gate before anything reaches the model: project, `imessage`, `sentBy.kind=human`, `receivedBy.kind=agent`, direct space, sender in allowlist, text or voice content only. Everything else is skipped (cursor still advances).
 - Subscribes with `{startSeq: <saved cursor>, apiVersion: "2026-07-01"}` on every connect, verifies the ack's apiVersion, saves the cursor after each handled event (`$HERMES_HOME/photon2-state.json`, 0600, with reply routes).
-- Replies: `reply:<message id>` idempotency key for the first send per inbound message, random key for later sends.
+- Sends: one random idempotency key per message, reused when timeouts, 408, 429 and 5xx are retried (3 attempts). Long replies are split at 4000 characters.
 - Voice messages are downloaded into Hermes' audio cache and transcribed by its `stt` provider. Local Whisper needs the `stt-whisper` extra (on NixOS: `extraDependencyGroups`) and defaults to English: set `stt.language: ""` to auto-detect. Replies are text.
-- Never logs keys, message text or handles.
+- The plugin's own logs never contain keys, message text, handles or names. Hermes' own logs may (e.g. the home channel).
+- One gateway per project (lock). An event whose handling fails 3 times is skipped.
 
 ## NixOS
 
