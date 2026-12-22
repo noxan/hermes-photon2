@@ -488,6 +488,51 @@ def test_registration():
     assert mod.Photon2Adapter.SUPPORTS_MESSAGE_EDITING is False
 
 
+def test_signals_are_contained(tmp_path, monkeypatch):
+    paths = []
+
+    async def read(request):
+        paths.append(request.match_info["id"])
+        raise web.HTTPTemporaryRedirect("/elsewhere")
+
+    async def elsewhere(request):
+        paths.append("followed")
+        return web.Response()
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/spaces/{{id}}/read", read)
+        app.router.add_post("/elsewhere", elsewhere)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+
+            async def ignore(ev):
+                pass
+            ad.handle_message = ignore
+            ev = event("o1")
+            ev["data"]["object"]["space"]["id"] = "a/b?c#d"
+            async with mod.aiohttp.ClientSession() as session:
+                ad._session = session
+                await ad._handle(ev)
+                await asyncio.gather(*ad._read_tasks)
+                await ad._handle(ev)  # duplicate: no second receipt
+                assert not ad._read_tasks
+            assert paths == ["a/b?c#d"]  # one path segment, redirect not followed
+            for closed in (session, None):
+                await mod._signal(closed, "http://127.0.0.1/read", "k")
+
+            async with mod.aiohttp.ClientSession() as ad._session:
+                pending = asyncio.create_task(asyncio.sleep(60))
+                ad._read_tasks.add(pending)
+                await ad.disconnect()
+                assert pending.cancelled()
+
+    asyncio.run(run())
+    ev = event()
+    ev["data"]["object"]["space"]["id"] = ".."
+    assert mod.screen_event(ev, project_id=PROJECT, allowlist=ALLOW) is None
+
+
 def test_unrouted_send_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)

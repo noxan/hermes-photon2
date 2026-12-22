@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 try:
     import aiohttp
@@ -117,8 +117,8 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     if data.get("projectId") != project_id or msg.get("projectId", project_id) != project_id:
         return None
     sent_by, received_by, space = _obj(msg.get("sentBy")), _obj(msg.get("receivedBy")), _obj(msg.get("space"))
-    if not all(_str(x.get("id")) for x in (msg, space, received_by)):
-        return None
+    if not all(_str(x.get("id")) for x in (msg, space, received_by)) or not space["id"].strip("."):
+        return None  # a space id of only dots would rewrite the /read URL path
     if msg.get("platform") != "imessage" or msg.get("status") != "received":
         return None
     if not all(x.get("platform") == "imessage" for x in (sent_by, received_by, space)):
@@ -279,12 +279,14 @@ async def _send_text(session, host, project_id, key, route, text, *, reply_to=No
 
 async def _signal(session, url, key, **kw) -> None:
     """Best-effort typing / read signal: a failure never affects the conversation."""
+    if session is None or session.closed:
+        return
     try:
-        async with session.post(url, headers={"Authorization": f"Bearer {key}"},
+        async with session.post(url, headers={"Authorization": f"Bearer {key}"}, allow_redirects=False,
                                 timeout=aiohttp.ClientTimeout(total=10), **kw) as resp:
             if resp.status >= 300:
                 logger.warning("photon2 %s signal: HTTP %d", "read" if url.endswith("/read") else "typing", resp.status)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+    except Exception as e:  # includes RuntimeError from a session closed meanwhile
         logger.debug("photon2 signal: %s", type(e).__name__)
 
 
@@ -388,6 +390,9 @@ class Photon2Adapter(BasePlatformAdapter):
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        for task in list(self._read_tasks):
+            task.cancel()
+        await asyncio.gather(*self._read_tasks, return_exceptions=True)
         if self._session:
             await self._session.close()
             self._session = None
@@ -542,7 +547,7 @@ class Photon2Adapter(BasePlatformAdapter):
         if self._dedup.contains(msg_id):
             return
         task = asyncio.create_task(_signal(  # "Read" as soon as Hermes has it, without delaying the turn
-            self._session, f"{self._host}/v1/projects/{self._project_id}/spaces/{msg['space']['id']}/read", self._key,
+            self._session, f"{self._host}/v1/projects/{self._project_id}/spaces/{quote(msg['space']['id'], safe='')}/read", self._key,
             params={"actorId": msg["receivedBy"]["id"]}))
         self._read_tasks.add(task)
         task.add_done_callback(self._read_tasks.discard)
