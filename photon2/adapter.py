@@ -6,6 +6,7 @@ Never logs keys, message text, handles or names.
 """
 
 import asyncio
+import html
 import io
 import json
 import logging
@@ -151,6 +152,12 @@ def _str(x) -> str:
     return x if isinstance(x, str) else ""
 
 
+def _words(part: dict) -> str:
+    """A text part as written. "xml" (mentions, effects) loses its markup, then is unescaped, in that order."""
+    text = _str(part.get("text"))
+    return html.unescape(re.sub(r"<[^<>]*>", "", text)) if part.get("format") == "xml" else text
+
+
 def _tapback(content: dict) -> str:
     """The accepted emoji of a reaction, "" for any other (image reactions included)."""
     kind, raw = content.get("kind", "emoji"), _str(content.get("reaction"))
@@ -204,8 +211,8 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     texts, attachments, extra = [], [], 0
     for part in map(_obj, parts if isinstance(parts, list) else []):
         kind = part.get("type")
-        if kind == "text" and _str(part.get("text")).strip():
-            texts.append(part["text"])
+        if kind == "text" and _words(part).strip():
+            texts.append(_words(part))
         elif kind in ("attachment", "voice") and re.fullmatch(r"\w+", _str(part.get("attachmentId")), re.ASCII):
             if len(attachments) < MAX_ATTACHMENTS:
                 # iMessage may also deliver a recording as an attachment carrying voice metadata.
@@ -600,7 +607,7 @@ async def _get_message(session, host, project_id, key, message_id) -> Optional[d
 def _text_of(message: dict) -> str:
     content = _obj(message.get("content"))
     parts = content.get("parts") if content.get("type") == "group" else [content]
-    return "\n".join(_str(p.get("text")) for p in map(_obj, parts if isinstance(parts, list) else [])
+    return "\n".join(_words(p) for p in map(_obj, parts if isinstance(parts, list) else [])
                      if p.get("type") == "text")[:QUOTE_MAX]
 
 
