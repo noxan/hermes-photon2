@@ -892,3 +892,33 @@ def test_register_tool_optional():
     (tool,) = tools
     assert tool["name"] == "imessage_react" and tool["is_async"] and tool["default_platforms"] == ("photon2",)
     assert tool["schema"]["parameters"]["required"] == ["emoji"]
+
+
+@pytest.mark.parametrize("swallows", [False, True])
+def test_stalled_handshake(tmp_path, monkeypatch, swallows):
+    monkeypatch.setattr(mod, "SUBSCRIBE_TIMEOUT", 0.02)
+    monkeypatch.setattr(mod, "ABANDON_TIMEOUT", 0.05, raising=False)
+    ad = _adapter(tmp_path, monkeypatch)
+
+    class Stalled(FakeSio):
+        async def stall(self):
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                if not swallows:
+                    raise
+                await asyncio.sleep(3600)
+
+        async def connect(self, url, **kw):
+            await self.stall()
+
+        async def disconnect(self):
+            await self.stall()
+
+    async def run():
+        ad._sio_factory = Stalled
+        session = asyncio.ensure_future(ad._stream_session())
+        done, _ = await asyncio.wait({session}, timeout=2)
+        assert done and isinstance(session.exception(), mod._Refused)
+
+    asyncio.run(run())
