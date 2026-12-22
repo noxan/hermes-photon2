@@ -1219,3 +1219,22 @@ def test_lost_caption_is_reported(tmp_path, monkeypatch):
         assert sent == ["upload", "attachment", "text"]
 
     asyncio.run(run())
+
+
+def test_failed_delivery_is_logged(tmp_path, monkeypatch, caplog):
+    ad = _adapter(tmp_path, monkeypatch)
+
+    def failed(project=PROJECT, **obj):
+        return {"type": "message.failed", "data": {"projectId": project, "object": obj}}
+
+    async def run():
+        ad.handle_message = None  # calling it would raise
+        secret = {"id": "pho_msg_secret", "content": {"type": "text", "text": "secret"}}
+        await ad._handle(failed(failure={"code": "RECIPIENT_UNREACHABLE", "detail": "secret"}, **secret))
+        await ad._handle(failed("pho_prj_other", failure={"code": "OTHER"}))
+        for bad in (failed(failure="x"), {"type": "message.failed", "data": 5}, failed()):
+            await ad._handle(bad)
+
+    asyncio.run(run())
+    assert caplog.text.count("RECIPIENT_UNREACHABLE") == 1
+    assert "secret" not in caplog.text and "OTHER" not in caplog.text
