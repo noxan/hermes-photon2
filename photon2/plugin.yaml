@@ -25,7 +25,7 @@ requires_env:
     password: false
 optional_env:
   - name: PHOTON2_HOME_CHANNEL
-    description: "Cron/notification target: an allowed sender handle (phone or email) that has texted the line, or a Photon space id"
+    description: "Cron/notification target: an allowed sender handle (phone or email) that has texted the line, or a Photon space id (recommended: Hermes may log this value)"
     prompt: "Home channel handle"
     password: false
   - name: PHOTON2_HOME_CHANNEL_NAME
@@ -37,6 +37,6 @@ optional_env:
     prompt: "Agent line handle"
     password: false
   - name: PHOTON2_API_HOST
-    description: "Photon API host (default https://api.photon.codes)"
+    description: "Photon API host, https only except on localhost (default https://api.photon.codes)"
     prompt: "API host"
     password: false
