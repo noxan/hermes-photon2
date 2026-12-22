@@ -10,6 +10,7 @@ import json
 import logging
 import random
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +44,7 @@ QUEUE_MAX = 128
 SUBSCRIBE_TIMEOUT = 10
 BACKOFF_MAX = 60
 RETRY_AFTER_CAP = 300
+TYPING_REFRESH = 10  # Hermes asks every 2 s; the bubble lasts longer than that
 VOICE_MAX_BYTES = 25 * 1024 * 1024
 VOICE_ATTEMPTS = 4
 VOICE_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
@@ -275,6 +277,17 @@ async def _send_text(session, host, project_id, key, route, text, *, reply_to=No
     return SendResult(success=True, message_id=ids[-1], continuation_message_ids=tuple(x for x in ids[:-1] if x))
 
 
+async def _signal(session, url, key, **kw) -> None:
+    """Best-effort typing / read signal: a failure never affects the conversation."""
+    try:
+        async with session.post(url, headers={"Authorization": f"Bearer {key}"},
+                                timeout=aiohttp.ClientTimeout(total=10), **kw) as resp:
+            if resp.status >= 300:
+                logger.warning("photon2 %s signal: HTTP %d", "read" if url.endswith("/read") else "typing", resp.status)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        logger.debug("photon2 signal: %s", type(e).__name__)
+
+
 async def _fetch_voice(session, host, project_id, key, attachment_id) -> Optional[tuple]:
     """Download a voice message into Hermes' audio cache. Returns (path, mime), or None once it is given up on."""
     url = f"{host}/v1/projects/{project_id}/attachments/{attachment_id}/content"
@@ -331,6 +344,8 @@ class Photon2Adapter(BasePlatformAdapter):
         self._state = _State(_state_path(), self._project_id)
         self._dedup = MessageDeduplicator(max_size=4000, ttl_seconds=48 * 3600)
         self._failures: Dict[int, int] = {}  # seq -> failed dispatch attempts
+        self._typing: Dict[str, float] = {}  # chat -> when typing was last sent
+        self._read_tasks: set = set()
         self._session = None
         self._task: Optional[asyncio.Task] = None
         self._fatal_task: Optional[asyncio.Task] = None
@@ -526,6 +541,11 @@ class Photon2Adapter(BasePlatformAdapter):
         msg_id = msg["id"]
         if self._dedup.contains(msg_id):
             return
+        task = asyncio.create_task(_signal(  # "Read" as soon as Hermes has it, without delaying the turn
+            self._session, f"{self._host}/v1/projects/{self._project_id}/spaces/{msg['space']['id']}/read", self._key,
+            params={"actorId": msg["receivedBy"]["id"]}))
+        self._read_tasks.add(task)
+        task.add_done_callback(self._read_tasks.discard)
         # Before the dedup mark: a disconnect mid-download must leave the event replayable.
         voice = await _fetch_voice(self._session, self._host, self._project_id, self._key, voice_id) if voice_id else None
         if voice_id and voice is None:
@@ -566,6 +586,22 @@ class Photon2Adapter(BasePlatformAdapter):
     def _send_retry_is_final(self, result: SendResult) -> bool:
         # _post_message already retried under one key: a resend or plain-text fallback would be a new message.
         return not result.retryable
+
+    async def _set_typing(self, chat_id: str, active: bool) -> None:
+        route = self._state.route(chat_id)
+        if route and self._session:
+            await _signal(self._session, f"{self._host}/v1/projects/{self._project_id}/messages", self._key, json={
+                "spaceId": route["space"], "senderId": route["agent"], "content": {"type": "typing", "active": active}})
+
+    async def send_typing(self, chat_id: str, metadata=None) -> None:
+        now = time.monotonic()
+        if now - self._typing.get(chat_id, -TYPING_REFRESH) >= TYPING_REFRESH:
+            self._typing[chat_id] = now
+            await self._set_typing(chat_id, True)
+
+    async def stop_typing(self, chat_id: str) -> None:
+        if self._typing.pop(chat_id, None) is not None:
+            await self._set_typing(chat_id, False)
 
     def format_message(self, content: str) -> str:
         return to_plain(content)
