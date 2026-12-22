@@ -745,13 +745,13 @@ def test_urls_survive_and_rejected_markdown(tmp_path, monkeypatch):
             async with mod.aiohttp.ClientSession() as ad._session:
                 for code in ("INVALID_CONTENT", "UNSUPPORTED_CONTENT", "VALIDATION_FAILED"):
                     sent.clear()
-                    script[:] = [("send", 422, code)]
+                    script[:] = [("send", 422, code)] * 2  # the quote may be at fault: markdown once without it
                     assert (await ad.send("s", "**hi**", reply_to="pho_msg_in")).success
                     bodies = [json.loads(b) for _, _, b in sent]
                     assert [(b["content"]["format"], b["content"]["text"]) for b in bodies] == [
-                        ("markdown", "**hi**"), ("plain", "hi")]
-                    assert sent[0][1]["Idempotency-Key"] != sent[1][1]["Idempotency-Key"]
-                    assert bodies[1]["parentMessageId"] == "pho_msg_in"
+                        ("markdown", "**hi**"), ("markdown", "**hi**"), ("plain", "hi")]
+                    assert len({h["Idempotency-Key"] for _, h, _ in sent}) == 3
+                    assert [b.get("parentMessageId") for b in bodies] == ["pho_msg_in", None, "pho_msg_in"]
                 sent.clear()
                 script[:] = [("send", 422, "INVALID_CONTENT")] * 2
                 assert not (await ad.send("s", "**hi**")).success and len(sent) == 2  # plain is tried once
@@ -882,22 +882,6 @@ def test_refused_parent_is_dropped(tmp_path, monkeypatch, status, code):
                 assert [k for k, _, _ in sent] == ["upload", "send", "send"]
                 first, second = [json.loads(b) for _, _, b in sent[1:]]
                 assert first.pop("parentMessageId") == "pho_msg_gone" and first == second
-
-    asyncio.run(run())
-
-
-def test_refused_content_still_quotes_as_plain_text(tmp_path, monkeypatch):
-    sent, script = [], []
-
-    async def run():
-        async with TestServer(_media_api(sent, script)) as server:
-            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
-            ad._state.routes["s"] = {"space": "s", "agent": "a"}
-            async with mod.aiohttp.ClientSession() as ad._session:
-                script[:] = [("send", 422, "INVALID_CONTENT")] * 2  # the markdown, with the quote and without
-                assert (await ad.send("s", "**hi**", reply_to="pho_msg_in")).success
-        assert [(b["content"]["format"], b.get("parentMessageId")) for b in (json.loads(x) for _, _, x in sent)] == [
-            ("markdown", "pho_msg_in"), ("markdown", None), ("plain", "pho_msg_in")]
 
     asyncio.run(run())
 
