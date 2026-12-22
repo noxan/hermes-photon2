@@ -640,7 +640,7 @@ class Photon2Adapter(BasePlatformAdapter):
         self._host = _host(config.extra)
         self._allow = parse_allowlist(get_scoped_secret("PHOTON2_ALLOWED_USERS", ""))
         self._recipient = get_scoped_secret("PHOTON2_RECIPIENT", "").strip()
-        self._sio_factory = sio_factory or (lambda: socketio.AsyncClient(reconnection=False))
+        self._sio_factory = sio_factory or (lambda: socketio.AsyncClient(reconnection=False, handle_sigint=False))
         self._state = _State(_state_path(), self._project_id)
         self._dedup = MessageDeduplicator(max_size=4000, ttl_seconds=48 * 3600)
         self._failures: Dict[int, int] = {}  # seq -> failed dispatch attempts
