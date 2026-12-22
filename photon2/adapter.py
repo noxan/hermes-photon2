@@ -28,7 +28,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import get_scoped_secret, seed_extra_from_env, send_error
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import MessageDeduplicator
+from gateway.platforms.helpers import MessageDeduplicator, strip_markdown
 from gateway.platforms.send_targets import parse_nonempty
 from hermes_constants import get_hermes_home
 
@@ -337,6 +337,9 @@ class Photon2Adapter(BasePlatformAdapter):
             idem = f"reply:{reply_to}"
         return await _post_message(self._session, self._host, self._project_id, self._key, route, content,
                                    reply_to=reply_to, idem=idem)
+
+    def format_message(self, content: str) -> str:
+        return strip_markdown(content, keep_link_targets=True)  # iMessage auto-links bare URLs only
 
     async def get_chat_info(self, chat_id: str) -> dict:
         return {"name": chat_id, "type": "dm"}
