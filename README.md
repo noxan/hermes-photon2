@@ -22,13 +22,14 @@ Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (o
 
 ## Behaviour
 
-- Static gate before anything reaches the model: project, `imessage`, `sentBy.kind=human`, `receivedBy.kind=agent`, direct space, sender in allowlist, text, voice, attachment or group content only. Everything else is skipped (cursor still advances).
+- Static gate before anything reaches the model: project, `imessage`, `sentBy.kind=human`, `receivedBy.kind=agent`, direct space, sender in allowlist, text, voice, attachment, group or tapback content only. Everything else is skipped (cursor still advances).
 - Subscribes with `{startSeq: <saved cursor>, apiVersion: "2026-07-01"}` on every connect, verifies the ack's apiVersion, saves the cursor after each handled event (`$HERMES_HOME/photon2-state.json`, 0600, with reply routes).
 - Sends: one random idempotency key per message, reused when timeouts, 408, 429 and 5xx are retried (3 attempts). Long replies are split at 4000 characters.
 - Replies are sent as `markdown`, links rewritten to bare URLs, non-http link targets (`mention:`, `mailto:`) dropped. A chunk whose URL contains `_ * ~`, or that the API rejects with 422, goes as plain text instead.
 - Voice messages are downloaded into Hermes' audio cache and transcribed by its `stt` provider. Local Whisper needs the `stt-whisper` extra (on NixOS: `extraDependencyGroups`) and defaults to English: set `stt.language: ""` to auto-detect.
 - Sends images, videos and files up to 100 MB (also from cron and `send_message`). A caption follows as its own message. Audio goes out as a voice message, transcoded to M4A with `ffmpeg` if needed (without it: as a file).
 - Photos, videos and files (up to 10 and 100 MB per message) land in Hermes' media caches; a failed one is noted in the text, the rest is delivered.
+- Tapbacks 👍 👎 ❓ on the agent's own messages reach it as `[Tapback: 👍 on your message]` with that message quoted; all others are ignored. A tapback never approves a command, but Hermes treats it as a normal message: it can interrupt a running turn, answer an open question or cancel a multiple-choice one.
 - Marks the chat as read when Hermes picks a message up and shows the typing bubble while it works (both best effort).
 - The plugin's own logs never contain keys, message text, handles or names. Hermes' own logs may (e.g. the home channel).
 - One gateway per project (lock). An event whose handling fails 3 times is skipped.
