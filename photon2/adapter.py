@@ -122,7 +122,8 @@ async def _bounded(aw, timeout: float) -> asyncio.Future:
 
 def normalize_handle(raw: str) -> str:
     """Email (lowercased) or phone number (digits, optional +). "" for anything else, which must never match."""
-    raw = raw.strip() if isinstance(raw, str) else ""
+    # ASCII only: lower() turns a Kelvin sign into "k", which would let a look-alike address in.
+    raw = raw.strip() if isinstance(raw, str) and raw.isascii() else ""
     if re.fullmatch(r"[^@\s]+@[^@\s]+", raw):
         return raw.lower()
     digits = re.sub(r"[ ().-]", "", raw)
