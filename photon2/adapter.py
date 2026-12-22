@@ -44,6 +44,7 @@ BACKOFF_MAX = 60
 VOICE_MAX_BYTES = 25 * 1024 * 1024
 VOICE_ATTEMPTS = 4
 VOICE_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
+DISPATCH_ATTEMPTS = 3
 
 
 class _Fatal(Exception):
@@ -76,6 +77,14 @@ def parse_allowlist(raw: str) -> Dict[str, str]:
     return out
 
 
+def _obj(x) -> dict:
+    return x if isinstance(x, dict) else {}
+
+
+def _str(x) -> str:
+    return x if isinstance(x, str) else ""
+
+
 def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], recipient: str = "") -> Optional[tuple]:
     """Static allowlist gate. Returns (message, canonical_sender, text, voice_attachment_id) or None.
 
@@ -83,11 +92,13 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     """
     if not isinstance(event, dict) or event.get("type") != "message.received":
         return None
-    data = event.get("data") or {}
-    msg = data.get("object") or {}
+    data = _obj(event.get("data"))
+    msg = _obj(data.get("object"))
     if data.get("projectId") != project_id or msg.get("projectId", project_id) != project_id:
         return None
-    sent_by, received_by, space = msg.get("sentBy") or {}, msg.get("receivedBy") or {}, msg.get("space") or {}
+    sent_by, received_by, space = _obj(msg.get("sentBy")), _obj(msg.get("receivedBy")), _obj(msg.get("space"))
+    if not all(_str(x.get("id")) for x in (msg, space, received_by)):
+        return None
     if msg.get("platform") != "imessage" or msg.get("status") != "received":
         return None
     if not all(x.get("platform") == "imessage" for x in (sent_by, received_by, space)):
@@ -106,13 +117,13 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     canonical = allowlist.get(handle) if handle else None
     if canonical is None:
         return None
-    content = msg.get("content") or {}
-    if content.get("type") == "text" and (content.get("text") or "").strip():
+    content = _obj(msg.get("content"))
+    if content.get("type") == "text" and _str(content.get("text")).strip():
         return msg, canonical, content["text"], None
     # iMessage may also deliver a recording as an attachment carrying voice metadata.
     is_voice = content.get("type") == "voice" or (
-        content.get("type") == "attachment" and "voice" in (content.get("metadata") or {}))
-    if is_voice and re.fullmatch(r"\w+", content.get("attachmentId") or ""):
+        content.get("type") == "attachment" and "voice" in _obj(content.get("metadata")))
+    if is_voice and re.fullmatch(r"\w+", _str(content.get("attachmentId"))):
         return msg, canonical, "", content["attachmentId"]
     return None
 
@@ -235,6 +246,7 @@ class Photon2Adapter(BasePlatformAdapter):
         self._state = _State(_state_path(), self._project_id)
         self._dedup = MessageDeduplicator(max_size=4000, ttl_seconds=48 * 3600)
         self._replied: set = set()
+        self._failures: Dict[int, int] = {}  # seq -> failed dispatch attempts
         self._session = None
         self._task: Optional[asyncio.Task] = None
 
@@ -336,10 +348,15 @@ class Photon2Adapter(BasePlatformAdapter):
                     continue
                 try:
                     await self._handle(event)
-                except Exception as e:  # stop before later deliveries; resume from the saved cursor
-                    logger.error("[%s] event handling failed: %s", self.name, type(e).__name__)
-                    gone.set()
-                    return
+                except Exception as e:
+                    self._failures[seq] = failed = self._failures.get(seq, 0) + 1
+                    if failed < DISPATCH_ATTEMPTS:  # stop before later deliveries; resume from the saved cursor
+                        logger.error("[%s] event handling failed: %s", self.name, type(e).__name__)
+                        gone.set()
+                        return
+                    logger.error("[%s] event handling failed %d times, skipping seq %d: %s",
+                                 self.name, failed, seq, type(e).__name__)
+                self._failures.pop(seq, None)
                 self._state.cursor = seq
                 self._state.save()
 
@@ -364,18 +381,22 @@ class Photon2Adapter(BasePlatformAdapter):
             raise _Fatal(fatal[0])
 
     async def _handle(self, event: dict) -> None:
-        hit = screen_event(event, project_id=self._project_id, allowlist=self._allow, recipient=self._recipient)
+        try:
+            hit = screen_event(event, project_id=self._project_id, allowlist=self._allow, recipient=self._recipient)
+        except Exception as e:  # malformed input must never block the stream
+            logger.warning("[%s] event screening failed: %s", self.name, type(e).__name__)
+            return
         if hit is None:
-            logger.debug("[%s] event %s dropped by allowlist/filter", self.name, (event or {}).get("id"))
+            logger.debug("[%s] event %s dropped by allowlist/filter", self.name, _str(_obj(event).get("id"))[:64])
             return
         msg, sender, text, voice_id = hit
         msg_id = msg["id"]
+        if self._dedup.contains(msg_id):
+            return
         # Before the dedup mark: a disconnect mid-download must leave the event replayable.
         voice = await _fetch_voice(self._session, self._host, self._project_id, self._key, voice_id) if voice_id else None
         if voice_id and voice is None:
             text = "[The user sent a voice message, but it could not be downloaded. Ask them to resend it or type it.]"
-        if self._dedup.is_duplicate(msg_id):
-            return
         space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
         route = {"space": space, "agent": agent}
         self._state.routes[space] = route
@@ -385,10 +406,17 @@ class Photon2Adapter(BasePlatformAdapter):
             ts = datetime.fromisoformat(msg["createdAt"].replace("Z", "+00:00"))
         except (KeyError, ValueError, AttributeError):
             ts = datetime.now(tz=timezone.utc)
-        await self.handle_message(MessageEvent(
+        inbound = MessageEvent(
             text=text, message_type=MessageType.VOICE if voice else MessageType.TEXT, source=source, message_id=msg_id,
             media_urls=[voice[0]] if voice else [], media_types=[voice[1]] if voice else [],
-            raw_message=None, timestamp=ts))
+            raw_message=None, timestamp=ts)
+        if self._dedup.is_duplicate(msg_id):  # claim
+            return
+        try:
+            await self.handle_message(inbound)
+        except BaseException:  # a failed or cancelled handoff must stay replayable
+            self._dedup.discard(msg_id)
+            raise
 
     # -- outbound -----------------------------------------------------------
 
