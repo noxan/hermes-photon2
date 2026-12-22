@@ -366,6 +366,7 @@ async def _post(session, url, key, kind, build, *, headers=None, timeout=30) -> 
                     if int(after) > SEND_RETRY_AFTER_CAP:
                         if resp.status == 429:  # nothing was accepted: the gateway may send it later
                             failed.retryable, failed.retry_after = True, float(after)
+                            failed.error = f"flood_control:{int(after)}"  # the delivery ledger waits that long
                         break
                     delay = int(after)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
