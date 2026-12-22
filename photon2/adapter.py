@@ -83,6 +83,7 @@ _PICTOGRAPH = ("(?:[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u21aa\u231a-\u23
                "\ufe0f?[\U0001f3fb-\U0001f3ff]?)")
 ONE_EMOJI = re.compile("[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f|"
                        f"{_PICTOGRAPH}(?:\u200d{_PICTOGRAPH})*")
+PHOTON_MESSAGE_ID = re.compile(r"pho_msg_\w+", re.ASCII)  # what parentMessageId accepts
 SEND_ATTEMPTS = 3
 CHUNK_SEND_ATTEMPTS = 6  # for a later part of a split reply: the head is visible and cannot be resent
 SEND_RETRY_DELAY = 1
@@ -389,9 +390,13 @@ async def _post(session, url, key, kind, build, *, headers=None, timeout=30, att
 async def _post_message(session, host, project_id, key, route, content: dict, *, reply_to=None,
                         attempts=SEND_ATTEMPTS) -> SendResult:
     """One message of any content type."""
+    # Hermes may anchor a turn it started itself on an id of its own: Photon refuses that as a parent.
+    parent = reply_to if PHOTON_MESSAGE_ID.fullmatch(_str(reply_to)) else None
+    if content["type"] == "reaction" and not parent:
+        return SendResult(success=False, error="there is no message to react to")
     body: Dict[str, Any] = {"spaceId": route["space"], "senderId": route["agent"], "content": content}
-    if reply_to:
-        body["parentMessageId"] = reply_to
+    if parent:
+        body["parentMessageId"] = parent
     res, reply = await _post(session, f"{host}/v1/projects/{project_id}/messages", key, "send", lambda: {"json": body},
                              attempts=attempts)
     res.message_id = reply.get("id")
@@ -1204,7 +1209,7 @@ async def _react(args: dict, **_) -> str:
     else:  # a redirect re-anchors the turn on the newest message; "" marks a tapback turn
         anchor = event.reply_anchor_override
         message_id = _str(anchor if anchor is not None else event.message_id)
-    if not (chat and re.fullmatch(r"\w+", message_id, re.ASCII)):
+    if not (chat and PHOTON_MESSAGE_ID.fullmatch(message_id)):
         return fail("there is no message to react to")
     project_id, key = _creds()
     if not (DEPS_AVAILABLE and project_id and key):
