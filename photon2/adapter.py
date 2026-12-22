@@ -338,13 +338,22 @@ class _State:
         return (self.routes.get(target) if target else None) or (self.routes.get(handle) if handle else None)
 
 
-async def _problem_code(resp) -> str:
+async def _problem_code(resp) -> tuple:
+    """(code, issues) of a problem body; issues is "path code, ..." of at most 5, safe to log.
+
+    Nothing else is taken from them: their message, like the body's detail, may echo content.
+    """
     try:
         body = await resp.json(content_type=None)
-        code = _str(_obj(body.get("error", body)).get("code"))
+        problem = _obj(body.get("error", body))
+        code = _str(problem.get("code"))
     except Exception:
-        return ""
-    return code if re.fullmatch(r"[A-Z_]{1,64}", code) else ""
+        return "", ""
+    found = problem.get("issues")
+    issues = (" ".join(v for v in (_str(_obj(i).get(k)) for k in ("path", "code"))
+                       if re.fullmatch(r"[\w.\[\]/$-]{1,64}", v, re.ASCII))
+              for i in (found[:5] if isinstance(found, list) else []))
+    return code if re.fullmatch(r"[A-Z_]{1,64}", code) else "", ", ".join(filter(None, issues))
 
 
 async def _post(session, url, key, kind, build, *, headers=None, timeout=30, attempts=SEND_ATTEMPTS) -> tuple:
@@ -368,8 +377,10 @@ async def _post(session, url, key, kind, build, *, headers=None, timeout=30, att
                         return SendResult(success=True), _obj(await resp.json())
                     except Exception:
                         return SendResult(success=True), {}
-                code = await _problem_code(resp)
+                code, issues = await _problem_code(resp)
                 logger.warning("photon2 %s failed: HTTP %d %s", kind, resp.status, code)
+                if resp.status == 422 and issues:
+                    logger.warning("photon2 %s issues: %s", kind, issues)
                 failed = SendResult(success=False, error=f"HTTP {resp.status} {code}".rstrip())
                 if not (resp.status in (408, 429) or resp.status >= 500 or (resp.status == 409 and code in (
                         "IDEMPOTENCY_REQUEST_IN_PROGRESS", "ATTACHMENT_UPLOAD_NOT_READY", "ATTACHMENT_NOT_READY"))):
