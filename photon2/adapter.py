@@ -51,6 +51,7 @@ MAX_MESSAGE_LENGTH = 4000
 QUEUE_MAX = 128
 SUBSCRIBE_TIMEOUT = 10
 ABANDON_TIMEOUT = 10  # for a cancelled task to unwind, before it is left behind
+WORKER_TIMEOUT = 180  # for the event in hand when the stream ends: a slow download plus a slow reply
 BACKOFF_MAX = 60
 RETRY_AFTER_CAP = 300
 TYPING_REFRESH = 10  # Hermes asks every 2 s; the bubble lasts longer than that
@@ -710,6 +711,7 @@ class Photon2Adapter(BasePlatformAdapter):
         failed: list = []
         overflow = False
         last_queued = self._state.cursor
+        busy = False  # an event is in the worker's hand
 
         def end(*_):
             gone.set()
@@ -762,12 +764,15 @@ class Photon2Adapter(BasePlatformAdapter):
         sio.on("connect_error", end)
 
         async def worker():
-            while True:
-                if overflow and queue.empty():
-                    return
+            nonlocal busy
+            while not (gone.is_set() or (overflow and queue.empty())):  # after the stream ends, take nothing more
+                busy = False
                 event, seq = await queue.get()
+                if gone.is_set():
+                    return
                 if seq <= self._state.cursor:
                     continue
+                busy = True
                 try:
                     await self._handle(event)
                 except Exception as e:
@@ -778,8 +783,9 @@ class Photon2Adapter(BasePlatformAdapter):
                     logger.error("[%s] event handling failed %d times, skipping seq %d: %s",
                                  self.name, failed, seq, type(e).__name__)
                 self._failures.pop(seq, None)
-                self._state.cursor = seq
+                self._state.cursor = max(self._state.cursor, seq)  # an abandoned worker may finish late
                 self._state.save()
+                busy = False
 
         def worker_done(task):  # however the worker stops, the session must not stay up idle
             if not task.cancelled() and task.exception():
@@ -805,9 +811,19 @@ class Photon2Adapter(BasePlatformAdapter):
             self._acked = False
             if acked.is_set() and self._running:
                 self._mark_degraded()
-            worker_task.cancel()
-            await asyncio.gather(worker_task, return_exceptions=True)
-            await _bounded(sio.disconnect(), ABANDON_TIMEOUT)
+            gone.set()
+            try:
+                if self._running:  # let the event in hand finish: cancelling it can leave the host half done
+                    if not busy:
+                        worker_task.cancel()  # idle in queue.get()
+                    if (await asyncio.wait({worker_task}, timeout=WORKER_TIMEOUT))[1]:
+                        logger.error("[%s] event still running after %d s: reconnecting without it",
+                                     self.name, WORKER_TIMEOUT)
+            finally:
+                try:
+                    await _bounded(worker_task, 0)  # cancels it if it is still running
+                finally:
+                    await _bounded(sio.disconnect(), ABANDON_TIMEOUT)
         if failed:
             raise failed[0]
         return acked.is_set()
@@ -883,7 +899,12 @@ class Photon2Adapter(BasePlatformAdapter):
             return
         try:
             await self.handle_message(inbound)
-        except BaseException:  # a failed or cancelled handoff must stay replayable
+        except asyncio.CancelledError:
+            if inbound.text.lstrip().startswith("/"):
+                return  # spent: a repeated /approve could approve something unseen, a lost command is resent
+            self._dedup.discard(msg_id)  # anything else stays replayable
+            raise
+        except BaseException:
             self._dedup.discard(msg_id)
             raise
 
