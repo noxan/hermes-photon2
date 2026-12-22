@@ -42,6 +42,7 @@ MAX_MESSAGE_LENGTH = 4000
 QUEUE_MAX = 128
 SUBSCRIBE_TIMEOUT = 10
 BACKOFF_MAX = 60
+RETRY_AFTER_CAP = 300
 VOICE_MAX_BYTES = 25 * 1024 * 1024
 VOICE_ATTEMPTS = 4
 VOICE_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
@@ -50,6 +51,19 @@ DISPATCH_ATTEMPTS = 3
 
 class _Fatal(Exception):
     """Unrecoverable (bad API version, protocol error): stop instead of retrying."""
+
+
+class _Refused(Exception):
+    """Subscribe not acknowledged: reconnect, no sooner than ``wait`` seconds."""
+
+    def __init__(self, message: str, wait: float = 0.0):
+        super().__init__(message)
+        self.wait = wait
+
+
+def _tag(value) -> str:
+    """Bounded, printable form of a server-provided code or reason, for logs."""
+    return "".join(c for c in _str(value)[:100] if c.isprintable())
 
 
 def normalize_handle(raw: str) -> str:
@@ -307,67 +321,84 @@ class Photon2Adapter(BasePlatformAdapter):
     async def _run(self) -> None:
         backoff = 1.0
         while self._running:
+            wait = 0.0
             try:
-                await self._stream_session()
-                backoff = 1.0
+                if await self._stream_session():
+                    backoff = 1.0
             except asyncio.CancelledError:
                 raise
             except _Fatal as e:
                 logger.error("[%s] stopping: %s", self.name, e)
                 self._set_fatal_error("photon2_fatal", str(e), retryable=False)
                 return
+            except _Refused as e:
+                logger.warning("[%s] %s", self.name, e)
+                wait = e.wait
             except Exception as e:
                 logger.warning("[%s] stream error: %s", self.name, type(e).__name__)
-            await asyncio.sleep(backoff * (0.5 + random.random()))
+            await asyncio.sleep(max(wait, backoff * (0.5 + random.random())))
             backoff = min(backoff * 2, BACKOFF_MAX)
 
-    async def _stream_session(self) -> None:
-        """One connection: subscribe on connect, process deliveries serially, return when it ends."""
+    async def _stream_session(self) -> bool:
+        """One connection: subscribe on connect, process deliveries serially. True if the subscribe was acked."""
         sio = self._sio_factory()
-        gone, acked = asyncio.Event(), asyncio.Event()
+        gone, answered, acked = asyncio.Event(), asyncio.Event(), asyncio.Event()
         queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX)
-        fatal: list = []
+        failed: list = []
+        overflow = False
         last_queued = self._state.cursor
 
-        def on_ack(result):
-            if not isinstance(result, dict) or not result.get("ok"):
-                code = ((result or {}).get("error") or {}).get("code") if isinstance(result, dict) else None
-                if code == "protocol_violation":
-                    fatal.append(f"subscribe refused ({(result['error'].get('reason') or code)})")
-                gone.set()
+        def end(*_):
+            gone.set()
+            answered.set()
+
+        def on_ack(result=None, *_):
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                err = _obj(_obj(result).get("error"))
+                code, wait = err.get("code"), err.get("retryAfterMs")
+                if err.get("retryable") is False or code in ("protocol_violation", "unauthorized"):
+                    failed.append(_Fatal(f"subscribe refused ({_tag(err.get('reason')) or _tag(code)})"))
+                else:
+                    wait = min(wait, RETRY_AFTER_CAP * 1000) / 1000 if type(wait) in (int, float) and wait > 0 else 0.0
+                    failed.append(_Refused(f"subscribe failed ({_tag(code)})", wait))
+                end()
                 return
             if result.get("apiVersion") != API_VERSION:
-                fatal.append("server acknowledged a different apiVersion")
-                gone.set()
+                failed.append(_Fatal("server acknowledged a different apiVersion"))
+                end()
                 return
-            start = result.get("startSeq") or 0
-            if self._state.cursor == 0 and start > 0:
+            start = result.get("startSeq")
+            if self._state.cursor == 0 and type(start) is int and start > 0:
                 self._state.cursor = start
                 self._state.save()
             acked.set()
+            answered.set()
 
         async def on_connect():
             await sio.emit("subscribe", {"startSeq": self._state.cursor, "apiVersion": API_VERSION}, callback=on_ack)
 
-        def on_delivery(event, meta=None):
-            nonlocal last_queued
-            seq = (meta or {}).get("seq")
-            if not isinstance(seq, int) or seq <= last_queued:
+        def on_delivery(event=None, meta=None, *_):
+            nonlocal last_queued, overflow
+            seq = _obj(meta).get("seq")
+            if overflow or type(seq) is not int or seq <= last_queued:
                 return
             try:
                 queue.put_nowait((event, seq))
                 last_queued = seq
-            except asyncio.QueueFull:
-                gone.set()  # reconnect, replay from the saved cursor
+            except asyncio.QueueFull:  # take nothing more (no gaps): drain, then reconnect and replay
+                overflow = True
 
         sio.on("connect", on_connect)
-        sio.on("disconnect", lambda *a: gone.set())
+        sio.on("disconnect", end)
         sio.on("delivery", on_delivery)
-        sio.on("delivery_error", lambda err=None: logger.warning("[%s] delivery_error %s", self.name, (err or {}).get("code")))
-        sio.on("connect_error", lambda *a: gone.set())
+        sio.on("delivery_error", lambda err=None, *_: logger.warning(
+            "[%s] delivery_error %s", self.name, _tag(_obj(err).get("code"))))
+        sio.on("connect_error", end)
 
         async def worker():
             while True:
+                if overflow and queue.empty():
+                    return
                 event, seq = await queue.get()
                 if seq <= self._state.cursor:
                     continue
@@ -377,7 +408,6 @@ class Photon2Adapter(BasePlatformAdapter):
                     self._failures[seq] = failed = self._failures.get(seq, 0) + 1
                     if failed < DISPATCH_ATTEMPTS:  # stop before later deliveries; resume from the saved cursor
                         logger.error("[%s] event handling failed: %s", self.name, type(e).__name__)
-                        gone.set()
                         return
                     logger.error("[%s] event handling failed %d times, skipping seq %d: %s",
                                  self.name, failed, seq, type(e).__name__)
@@ -385,15 +415,22 @@ class Photon2Adapter(BasePlatformAdapter):
                 self._state.cursor = seq
                 self._state.save()
 
+        def worker_done(task):  # however the worker stops, the session must not stay up idle
+            if not task.cancelled() and task.exception():
+                logger.error("[%s] worker died: %s", self.name, type(task.exception()).__name__)
+            end()
+
         worker_task = asyncio.create_task(worker())
+        worker_task.add_done_callback(worker_done)
         try:
             await sio.connect(
                 self._host, socketio_path=f"/v1/projects/{self._project_id}/events/ws",
-                transports=["websocket"], headers={"Authorization": f"Bearer {self._key}"})
+                transports=["websocket"], headers={"Authorization": f"Bearer {self._key}"},
+                wait_timeout=SUBSCRIBE_TIMEOUT)
             try:
-                await asyncio.wait_for(acked.wait(), SUBSCRIBE_TIMEOUT)
+                await asyncio.wait_for(answered.wait(), SUBSCRIBE_TIMEOUT)
             except asyncio.TimeoutError:
-                pass
+                raise _Refused("no subscribe ack") from None
             await gone.wait()
         finally:
             worker_task.cancel()
@@ -402,8 +439,9 @@ class Photon2Adapter(BasePlatformAdapter):
                 await sio.disconnect()
             except Exception:
                 pass
-        if fatal:
-            raise _Fatal(fatal[0])
+        if failed:
+            raise failed[0]
+        return acked.is_set()
 
     async def _handle(self, event: dict) -> None:
         try:

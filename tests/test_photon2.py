@@ -280,6 +280,68 @@ def test_state_file(tmp_path, monkeypatch):
     assert state.cursor == 9
 
 
+class AckSio(FakeSio):
+    """Answers subscribe with a fixed ack (None: never answers)."""
+    ack = None
+
+    async def emit(self, name, data, callback=None):
+        if AckSio.ack is not None:
+            callback(AckSio.ack)
+
+
+def test_subscribe_failures(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "SUBSCRIBE_TIMEOUT", 0.05)
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._sio_factory = AckSio
+
+    async def attempt(ack):
+        AckSio.ack = ack
+        try:
+            return await asyncio.wait_for(ad._stream_session(), 2)
+        except (mod._Fatal, mod._Refused) as e:
+            return e
+
+    def refused(**error):
+        return {"ok": False, "error": error}
+
+    async def run():
+        assert isinstance(await attempt(None), mod._Refused)  # silence is not success
+        for ack in (refused(code="unauthorized"), refused(code="x", retryable=False), refused(code="protocol_violation")):
+            assert isinstance(await attempt(ack), mod._Fatal)
+        busy = await attempt(refused(code="capacity", retryable=True, retryAfterMs=60000))
+        assert isinstance(busy, mod._Refused) and busy.wait == 60
+        assert (await attempt(refused(retryAfterMs=10**9))).wait == 300
+        assert isinstance(await attempt("nope"), mod._Refused)
+
+    asyncio.run(run())
+
+
+def test_overflow_drains_without_gaps(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "QUEUE_MAX", 2)
+    ad = _adapter(tmp_path, monkeypatch)
+    got = []
+
+    async def run():
+        class Burst(FakeSio):
+            async def emit(self, name, data, callback=None):
+                callback({"ok": True, "apiVersion": data["apiVersion"]})
+                for seq in (1, 2, 3):
+                    self.h["delivery"](event(f"m{seq}"), {"seq": seq})  # 3 overflows
+                await asyncio.sleep(0)
+                self.h["delivery"](event("m4"), {"seq": 4})  # room again, but taking it would skip 3
+                self.h["delivery"](event("m9"), {"seq": True})
+
+        async def handle(ev):
+            await asyncio.sleep(0.01)
+            got.append(ev.message_id)
+
+        ad._sio_factory, ad.handle_message = Burst, handle
+        assert await asyncio.wait_for(ad._stream_session(), 2)  # ends by itself once drained
+
+    asyncio.run(run())
+    assert got == ["m1", "m2"] and ad._state.cursor == 2
+
+
 def test_unrouted_send_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
