@@ -922,3 +922,100 @@ def test_stalled_handshake(tmp_path, monkeypatch, swallows):
         assert done and isinstance(session.exception(), mod._Refused)
 
     asyncio.run(run())
+
+
+def _running(tmp_path, monkeypatch, handle, script, sio=FakeSio):
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._sio_factory, ad.handle_message, ad._running = sio, handle, True
+    FakeSio.script = script
+    return ad
+
+
+def test_stream_end_keeps_event_in_hand(tmp_path, monkeypatch):
+    got = []
+
+    async def handle(ev):  # like the host's cancel_session_processing, it swallows a cancel
+        try:
+            await asyncio.sleep(0.4)  # FakeSio drops the stream after 0.2 s
+            got.append(ev.message_id)
+        except asyncio.CancelledError:
+            got.append("cancelled")
+
+    ad = _running(tmp_path, monkeypatch, handle, [(1, event("m1", content={"type": "text", "text": "/stop"})),
+                                                  (2, event("m2"))])
+
+    async def run():
+        await asyncio.wait_for(ad._stream_session(), 2)
+
+    asyncio.run(run())
+    assert got == ["m1"] and ad._state.cursor == 1  # finished and saved, the next left for the replay
+
+
+def test_stuck_event_is_abandoned(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "WORKER_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(mod, "ABANDON_TIMEOUT", 0.05, raising=False)
+    got, release = [], []
+
+    async def handle(ev):
+        got.append(ev.message_id)
+        while not release[0].is_set():
+            try:
+                await release[0].wait()
+            except asyncio.CancelledError:
+                pass
+
+    ad = _running(tmp_path, monkeypatch, handle, [(1, event("m1")), (2, event("m2"))])
+
+    async def run():
+        release.append(asyncio.Event())
+        done, _ = await asyncio.wait({asyncio.ensure_future(ad._stream_session())}, timeout=2)
+        assert done
+        ad._state.cursor = 7  # a later session moved on
+        release[0].set()
+        await asyncio.sleep(0.05)
+        assert got == ["m1"] and ad._state.cursor == 7  # no next event, never backwards
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("swallows", [False, True])
+def test_disconnect_while_handling(tmp_path, monkeypatch, swallows):
+    monkeypatch.setattr(mod, "ABANDON_TIMEOUT", 0.05, raising=False)
+    started = []
+
+    async def handle(ev):
+        started.append(ev.message_id)
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            if not swallows:
+                raise
+            await asyncio.sleep(3600)  # the first cancel is lost
+
+    ad = _running(tmp_path, monkeypatch, handle, [(1, event("m1"))])
+
+    async def run():
+        ad._task = asyncio.create_task(ad._run())
+        await asyncio.sleep(0.05)
+        done, _ = await asyncio.wait({asyncio.ensure_future(ad.disconnect())}, timeout=2)
+        assert started == ["m1"] and done
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text,kept", [("/approve", True), ("approve it", False)])
+def test_cancelled_command_is_spent(tmp_path, monkeypatch, text, kept):
+    ad = _adapter(tmp_path, monkeypatch)
+
+    async def handle(ev):
+        raise asyncio.CancelledError
+
+    async def run():
+        ad.handle_message = handle
+        try:
+            await ad._handle(event("c1", content={"type": "text", "text": text}))
+        except asyncio.CancelledError:
+            pass
+        assert ad._dedup.contains("c1") is kept
+
+    asyncio.run(run())
