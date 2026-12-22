@@ -1067,3 +1067,49 @@ def test_download_deadline(tmp_path, monkeypatch):
             assert len(got[0].media_urls) == 1 and got[0].text.count("could not be downloaded") == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_stop_overtakes_a_download(tmp_path, monkeypatch, late):
+    """/stop and /deny run while an earlier message is still downloading; nothing else does."""
+    got, release = [], []
+
+    def text(msg_id, body, **kw):
+        return event(msg_id, content={"type": "text", "text": body}, **kw)
+
+    async def content(request):
+        await release[0].wait()
+        return web.Response(body=b"%PDF", content_type="application/pdf")
+
+    later = [(2, text("yes", "/approve")), (3, text("chat", "stop")), (4, text("evil", "/stop", handle="+15559999999")),
+             (5, text("stop", "/STOP now")), (6, text("no", "/deny"))]
+
+    class Stream(FakeSio):
+        async def emit(self, name, data, callback=None):
+            callback({"ok": True, "apiVersion": data["apiVersion"]})
+            self.h["delivery"](event("file", content={"type": "attachment", "attachmentId": "a"}), {"seq": 1})
+            if late:  # arrives once the download is running, not already queued when it starts
+                await asyncio.sleep(0.1)
+            for seq, ev in later:
+                self.h["delivery"](ev, {"seq": seq})
+
+    async def capture(ev):
+        got.append(ev.message_id)
+
+    async def run():
+        release.append(asyncio.Event())
+        async with TestServer(_files(("attachments/{id}/content", content))) as server:
+            ad = _running(tmp_path, monkeypatch, capture, [], sio=Stream)
+            ad._host = str(server.make_url("")).rstrip("/")
+            async with mod.aiohttp.ClientSession() as ad._session:
+                session = asyncio.create_task(ad._stream_session())
+                await asyncio.sleep(0.3)
+                assert got == ["stop", "no"] and ad._state.cursor == 0
+                release[0].set()
+                await asyncio.sleep(0.2)
+                assert got == ["stop", "no", "file", "yes", "chat"] and ad._state.cursor == 6
+                session.cancel()
+                await asyncio.wait({session}, timeout=1)
+                assert session.done() and not ad._command_tasks
+
+    asyncio.run(run())

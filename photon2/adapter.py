@@ -636,6 +636,7 @@ class Photon2Adapter(BasePlatformAdapter):
         self._failures: Dict[int, int] = {}  # seq -> failed dispatch attempts
         self._typing: Dict[str, float] = {}  # chat -> when typing was last sent
         self._read_tasks: set = set()
+        self._command_tasks: set = set()  # /stop and /deny handled past a download
         self._session = None
         self._task: Optional[asyncio.Task] = None
         self._fatal_task: Optional[asyncio.Task] = None
@@ -678,9 +679,11 @@ class Photon2Adapter(BasePlatformAdapter):
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
-        for task in list(self._read_tasks):
+        tasks = self._read_tasks | self._command_tasks
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self._read_tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.wait(tasks, timeout=ABANDON_TIMEOUT)
         if self._session:
             await self._session.close()
             self._session = None
@@ -720,6 +723,20 @@ class Photon2Adapter(BasePlatformAdapter):
         overflow = False
         last_queued = self._state.cursor
         busy = False  # an event is in the worker's hand
+        urgent: list = []  # queued /stop and /deny, which must not wait for a download
+        fetching = False
+
+        def expedite():
+            while urgent:  # the worker meets them again later and finds them deduplicated
+                task = asyncio.create_task(self._handle(urgent.pop(0)))
+                self._command_tasks.add(task)
+                task.add_done_callback(self._command_done)
+
+        def on_fetching(active: bool):
+            nonlocal fetching
+            fetching = active
+            if active:
+                expedite()
 
         def end(*_):
             gone.set()
@@ -763,6 +780,11 @@ class Photon2Adapter(BasePlatformAdapter):
                 last_queued = seq
             except asyncio.QueueFull:  # take nothing more (no gaps): drain, then reconnect and replay
                 overflow = True
+                return
+            if self._is_urgent(event):
+                urgent.append(event)
+                if fetching:
+                    expedite()
 
         sio.on("connect", on_connect)
         sio.on("disconnect", end)
@@ -782,7 +804,7 @@ class Photon2Adapter(BasePlatformAdapter):
                     continue
                 busy = True
                 try:
-                    await self._handle(event)
+                    await self._handle(event, on_fetching)
                 except Exception as e:
                     self._failures[seq] = failed = self._failures.get(seq, 0) + 1
                     if failed < DISPATCH_ATTEMPTS:  # stop before later deliveries; resume from the saved cursor
@@ -836,7 +858,25 @@ class Photon2Adapter(BasePlatformAdapter):
             raise failed[0]
         return acked.is_set()
 
-    async def _handle(self, event: dict) -> None:
+    def _is_urgent(self, event) -> bool:
+        """An allowed sender's /stop or /deny (never /approve): the same gate as everything else."""
+        try:
+            hit = screen_event(event, project_id=self._project_id, allowlist=self._allow, recipient=self._recipient)
+        except Exception:
+            return False
+        if hit is None:
+            return False
+        msg, _, text, attachments = hit
+        words = text.split(maxsplit=1)
+        return (not attachments and msg["content"].get("type") != "reaction" and bool(words)
+                and words[0].lower() in ("/stop", "/deny"))
+
+    def _command_done(self, task: asyncio.Task) -> None:
+        self._command_tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            logger.error("[%s] command handling failed: %s", self.name, type(task.exception()).__name__)
+
+    async def _handle(self, event: dict, on_fetching=None) -> None:
         try:
             hit = screen_event(event, project_id=self._project_id, allowlist=self._allow, recipient=self._recipient)
         except Exception as e:  # malformed input must never block the stream
@@ -872,9 +912,15 @@ class Photon2Adapter(BasePlatformAdapter):
             task.add_done_callback(self._read_tasks.discard)
         # Before the dedup mark: a disconnect mid-download must leave the event replayable.
         budget, deadline = [MEDIA_MAX_BYTES], time.monotonic() + FETCH_DEADLINE
-        fetched = await asyncio.gather(*(
-            _fetch(self._session, self._host, self._project_id, self._key, attachment_id, voice, budget, deadline)
-            for attachment_id, voice in attachments))
+        if attachments and on_fetching:
+            on_fetching(True)
+        try:
+            fetched = await asyncio.gather(*(
+                _fetch(self._session, self._host, self._project_id, self._key, attachment_id, voice, budget, deadline)
+                for attachment_id, voice in attachments))
+        finally:
+            if attachments and on_fetching:
+                on_fetching(False)
         media, notes = [], []
         for result, (_, voice) in zip(fetched, attachments):
             if result:
