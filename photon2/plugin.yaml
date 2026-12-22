@@ -3,8 +3,8 @@ label: iMessage via Photon 2.0
 kind: platform
 version: 0.4.0
 description: >
-  Photon 2.0 (api.photon.codes) iMessage gateway adapter: text, plus inbound voice messages and attachments. Inbound over the project's
-  Socket.IO event stream (no webhook, no public URL), outbound through the REST sendMessage API.
+  Photon 2.0 (api.photon.codes) iMessage gateway adapter: text, voice messages and attachments, both ways. Inbound over the project's
+  Socket.IO event stream (no webhook, no public URL), outbound through the REST upload and sendMessage APIs.
   Pure Python (python-socketio + aiohttp, both already in Hermes' environment). Coexists with the
   bundled Photon 1.0 `photon` plugin.
 author: community
