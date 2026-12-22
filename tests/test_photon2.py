@@ -1257,3 +1257,26 @@ def test_server_behind_cursor_warns_once(tmp_path, monkeypatch, caplog, start, s
 
     asyncio.run(run())
     assert caplog.text.count("behind the saved cursor") == warnings and ad._state.cursor == 9
+
+
+@pytest.mark.parametrize("stable,delays", [(60, [1, 2, 4]), (0, [1, 1, 1])])
+def test_backoff_resets_only_after_a_stable_session(tmp_path, monkeypatch, stable, delays):
+    class Drops(FakeSio):
+        async def emit(self, name, data, callback=None):
+            callback({"ok": True, "apiVersion": data["apiVersion"]})
+            self.h["disconnect"]()
+
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._sio_factory, ad._running = Drops, True
+    slept, sleep = [], asyncio.sleep
+
+    async def record(delay, *a):
+        slept.append(delay)
+        ad._running = len(slept) < 3
+        await sleep(0)
+
+    monkeypatch.setattr(mod, "STABLE_SESSION", stable, raising=False)
+    monkeypatch.setattr(mod.random, "random", lambda: 0.5)
+    monkeypatch.setattr(mod.asyncio, "sleep", record)
+    asyncio.run(ad._run())
+    assert slept == delays

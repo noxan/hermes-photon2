@@ -53,6 +53,7 @@ SUBSCRIBE_TIMEOUT = 10
 ABANDON_TIMEOUT = 10  # for a cancelled task to unwind, before it is left behind
 WORKER_TIMEOUT = 180  # for the event in hand when the stream ends: a slow download plus a slow reply
 BACKOFF_MAX = 60
+STABLE_SESSION = 60  # a subscription this long resets the reconnect backoff
 RETRY_AFTER_CAP = 300
 TYPING_REFRESH = 10  # Hermes asks every 2 s; the bubble lasts longer than that
 VOICE_MAX_BYTES = 25 * 1024 * 1024
@@ -650,6 +651,7 @@ class Photon2Adapter(BasePlatformAdapter):
         self._task: Optional[asyncio.Task] = None
         self._fatal_task: Optional[asyncio.Task] = None
         self._acked = False  # the current stream session is subscribed
+        self._lasted = 0.0  # seconds the last session stayed subscribed
 
     @property
     def send_path_degraded(self) -> bool:  # publishes "retrying", not "connected", until a subscribe is acked
@@ -705,7 +707,7 @@ class Photon2Adapter(BasePlatformAdapter):
         while self._running:
             wait = 0.0
             try:
-                if await self._stream_session():
+                if await self._stream_session() and self._lasted >= STABLE_SESSION:
                     backoff = 1.0
             except asyncio.CancelledError:
                 raise
@@ -732,6 +734,7 @@ class Photon2Adapter(BasePlatformAdapter):
         overflow = False
         last_queued = self._state.cursor
         busy = False  # an event is in the worker's hand
+        acked_at = 0.0
         urgent: list = []  # queued /stop and /deny, which must not wait for a download
         fetching = False
 
@@ -761,6 +764,7 @@ class Photon2Adapter(BasePlatformAdapter):
                                "skipped as already handled", self.name, seq, self._state.cursor)
 
         def on_ack(result=None, *_):
+            nonlocal acked_at
             if not isinstance(result, dict) or result.get("ok") is not True:
                 err = _obj(_obj(result).get("error"))
                 code, wait = err.get("code"), err.get("retryAfterMs")
@@ -780,6 +784,7 @@ class Photon2Adapter(BasePlatformAdapter):
             if self._state.cursor == 0 and type(start) is int and start > 0:
                 self._state.cursor = start
                 self._state.save()
+            acked_at = time.monotonic()
             acked.set()
             answered.set()
             self._acked = True
@@ -859,6 +864,7 @@ class Photon2Adapter(BasePlatformAdapter):
             await gone.wait()
         finally:
             self._acked = False
+            self._lasted = time.monotonic() - acked_at if acked.is_set() else 0.0
             if acked.is_set() and self._running:
                 self._mark_degraded()
             gone.set()
