@@ -342,6 +342,42 @@ def test_overflow_drains_without_gaps(tmp_path, monkeypatch):
     assert got == ["m1", "m2"] and ad._state.cursor == 2
 
 
+def test_status_fatal_and_lock(tmp_path, monkeypatch):
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._sio_factory = AckSio
+    AckSio.ack = {"ok": False, "error": {"code": "unauthorized"}}
+    states, locks, notified = [], [], []
+    monkeypatch.setattr(ad, "_write_runtime_status_safe", lambda context, **kw: states.append(kw.get("platform_state")))
+    monkeypatch.setattr(ad, "_acquire_platform_lock", lambda scope, identity, desc: locks.append(identity) or True)
+    monkeypatch.setattr(ad, "_release_platform_lock", lambda: locks.append("released"))
+
+    async def handler(adapter):
+        await adapter.disconnect()  # what the gateway does; it cancels the stream task
+        await asyncio.sleep(0)
+        notified.append(adapter.fatal_error_code)
+
+    async def run():
+        ad._fatal_error_handler = handler
+        assert await ad.connect()
+        assert ad.send_path_degraded
+        for _ in range(100):
+            if notified:
+                break
+            await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert notified == ["photon2_fatal"] and locks == [PROJECT, "released"]
+    assert "connected" not in states and "retrying" in states
+
+    held = _adapter(tmp_path, monkeypatch)
+    monkeypatch.setattr(held, "_acquire_platform_lock", lambda *a: False)
+
+    async def refused():
+        assert await held.connect() is False and held._task is None
+
+    asyncio.run(refused())
+
+
 def test_unrouted_send_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
