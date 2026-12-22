@@ -47,6 +47,9 @@ VOICE_MAX_BYTES = 25 * 1024 * 1024
 VOICE_ATTEMPTS = 4
 VOICE_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
 DISPATCH_ATTEMPTS = 3
+SEND_ATTEMPTS = 3
+SEND_RETRY_DELAY = 1
+SEND_RETRY_AFTER_CAP = 30  # longest Retry-After slept inside a send
 
 
 class _Fatal(Exception):
@@ -205,26 +208,71 @@ class _State:
         return (self.routes.get(target) if target else None) or (self.routes.get(handle) if handle else None)
 
 
-async def _post_message(session, host, project_id, key, route, text, *, reply_to=None, idem=None) -> SendResult:
+async def _problem_code(resp) -> str:
+    try:
+        body = await resp.json(content_type=None)
+        code = _str(_obj(body.get("error", body)).get("code"))
+    except Exception:
+        return ""
+    return code if re.fullmatch(r"[A-Z_]{1,64}", code) else ""
+
+
+async def _post_message(session, host, project_id, key, route, text, *, reply_to=None) -> SendResult:
+    """One message. Retries reuse the Idempotency-Key and body, so a send that did land is not repeated."""
     body: Dict[str, Any] = {
         "spaceId": route["space"], "senderId": route["agent"],
         "content": {"type": "text", "format": "plain", "text": text},
     }
     if reply_to:
         body["parentMessageId"] = reply_to
-    headers = {"Authorization": f"Bearer {key}", "Idempotency-Key": idem or f"send:{uuid.uuid4().hex}"}
-    try:
-        async with session.post(f"{host}/v1/projects/{project_id}/messages", json=body, headers=headers,
-                                allow_redirects=False, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-            if resp.status < 300:
-                try:
-                    return SendResult(success=True, message_id=(await resp.json()).get("id"))
-                except Exception:
-                    return SendResult(success=True)
-            logger.warning("photon2 send failed: HTTP %d", resp.status)
-            return SendResult(success=False, error=f"HTTP {resp.status}", retryable=resp.status in (408, 429) or resp.status >= 500)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        return SendResult(success=False, error=type(e).__name__, retryable=True)
+    headers = {"Authorization": f"Bearer {key}", "Idempotency-Key": f"send:{uuid.uuid4().hex}"}
+    failed = SendResult(success=False, error="not connected")
+    for attempt in range(SEND_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(delay)
+        if getattr(session, "closed", False):  # disconnected meanwhile
+            break
+        delay = SEND_RETRY_DELAY * 2 ** attempt
+        try:
+            async with session.post(f"{host}/v1/projects/{project_id}/messages", json=body, headers=headers,
+                                    allow_redirects=False, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                if resp.status < 300:
+                    try:
+                        return SendResult(success=True, message_id=(await resp.json()).get("id"))
+                    except Exception:
+                        return SendResult(success=True)
+                code = await _problem_code(resp)
+                logger.warning("photon2 send failed: HTTP %d %s", resp.status, code)
+                failed = SendResult(success=False, error=f"HTTP {resp.status} {code}".rstrip())
+                if not (resp.status in (408, 429) or resp.status >= 500
+                        or (resp.status == 409 and code == "IDEMPOTENCY_REQUEST_IN_PROGRESS")):
+                    break
+                after = resp.headers.get("Retry-After", "")
+                if re.fullmatch(r"[0-9]{1,9}", after):
+                    if int(after) > SEND_RETRY_AFTER_CAP:
+                        if resp.status == 429:  # nothing was accepted: the gateway may send it later
+                            failed.retryable, failed.retry_after = True, float(after)
+                        break
+                    delay = int(after)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            logger.warning("photon2 send failed: %s", type(e).__name__)
+            failed = SendResult(success=False, error=type(e).__name__)
+    return failed
+
+
+async def _send_text(session, host, project_id, key, route, text, *, reply_to=None) -> SendResult:
+    """Plain text, split to the API's limit and sent in order."""
+    if not text.strip():
+        return SendResult(success=False, error="empty message")
+    ids: list = []
+    for i, chunk in enumerate(BasePlatformAdapter.truncate_message(text, MAX_MESSAGE_LENGTH)):
+        res = await _post_message(session, host, project_id, key, route, chunk, reply_to=None if i else reply_to)
+        if not res.success:
+            if i:  # the head is visible: it must not be sent again
+                res.retryable, res.retry_after, res.raw_response = False, None, {"partial_overflow": True}
+            return res
+        ids.append(res.message_id)
+    return SendResult(success=True, message_id=ids[-1], continuation_message_ids=tuple(x for x in ids[:-1] if x))
 
 
 async def _fetch_voice(session, host, project_id, key, attachment_id) -> Optional[tuple]:
@@ -270,6 +318,7 @@ def is_connected(config) -> bool:
 
 class Photon2Adapter(BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
+    splits_long_messages = True
 
     def __init__(self, config: PlatformConfig, sio_factory=None):
         super().__init__(config=config, platform=Platform("photon2"))
@@ -280,7 +329,6 @@ class Photon2Adapter(BasePlatformAdapter):
         self._sio_factory = sio_factory or (lambda: socketio.AsyncClient(reconnection=False))
         self._state = _State(_state_path(), self._project_id)
         self._dedup = MessageDeduplicator(max_size=4000, ttl_seconds=48 * 3600)
-        self._replied: set = set()
         self._failures: Dict[int, int] = {}  # seq -> failed dispatch attempts
         self._session = None
         self._task: Optional[asyncio.Task] = None
@@ -509,12 +557,14 @@ class Photon2Adapter(BasePlatformAdapter):
         route = self._state.route(chat_id)
         if route is None:
             return SendResult(success=False, error="no route: the recipient must text the line first")
-        idem = None
-        if reply_to and reply_to not in self._replied:  # one reply:<id> key per inbound; later sends are new
-            self._replied.add(reply_to)
-            idem = f"reply:{reply_to}"
-        return await _post_message(self._session, self._host, self._project_id, self._key, route, self.format_message(content),
-                                   reply_to=reply_to, idem=idem)
+        if self._session is None or self._session.closed:
+            return SendResult(success=False, error="not connected")
+        return await _send_text(self._session, self._host, self._project_id, self._key, route,
+                                self.format_message(content), reply_to=reply_to)
+
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        # _post_message already retried under one key: a resend or plain-text fallback would be a new message.
+        return not result.retryable
 
     def format_message(self, content: str) -> str:
         return to_plain(content)
@@ -544,8 +594,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     if not _secure_host(host):
         return send_error("photon2 standalone send: PHOTON2_API_HOST must be https (http only on loopback)")
     async with aiohttp.ClientSession() as session:
-        res = await _post_message(session, host, project_id, key, route,
-                                 to_plain(message))
+        res = await _send_text(session, host, project_id, key, route, to_plain(message))
     if not res.success:
         return send_error(f"photon2 send failed: {res.error}")
     return {"success": True, "platform": "photon2", "chat_id": chat_id, "message_id": res.message_id}

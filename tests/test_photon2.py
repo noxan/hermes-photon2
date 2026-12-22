@@ -144,11 +144,11 @@ def test_stream_and_reply(tmp_path, monkeypatch):
             await ad._session.close()
 
             h1, b1 = sent[0]
-            assert h1["Authorization"] == "Bearer pho_sk_x" and h1["Idempotency-Key"] == "reply:m1"
+            assert h1["Authorization"] == "Bearer pho_sk_x" and h1["Idempotency-Key"].startswith("send:")
             assert b1 == {"spaceId": "pho_spc_me@example.com", "senderId": "pho_usr_agent", "parentMessageId": "m1",
                           "content": {"type": "text", "format": "plain", "text": "ok"}}
             assert sent[1][1]["content"]["text"] == "Yes https://x.com/a, docs\nhttps://y.z/b"
-            assert sent[1][0]["Idempotency-Key"].startswith("send:")
+            assert sent[1][0]["Idempotency-Key"] != h1["Idempotency-Key"]  # one key per logical message
 
             # cursor + routes survive a restart; resubscribe resumes from the saved cursor
             assert mod._State(mod._state_path(), PROJECT).cursor == 6
@@ -376,6 +376,59 @@ def test_status_fatal_and_lock(tmp_path, monkeypatch):
         assert await held.connect() is False and held._task is None
 
     asyncio.run(refused())
+
+
+def test_send_retries_and_splits(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "SEND_RETRY_DELAY", 0)
+    script, sent = [], []  # responses to hand out before accepting; (key, body) of every request
+
+    async def post(request):
+        sent.append((request.headers["Idempotency-Key"], await request.json()))
+        status, code, after = script.pop(0) if script else (202, "", None)
+        return web.json_response({"id": f"m{len(sent)}"} if status == 202 else {"code": code}, status=status,
+                                 headers={"Retry-After": after} if after else {})
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            assert not (await ad.send("s", "x")).success  # no session: a result, not an exception
+
+            async def attempt(text, *responses):
+                script[:], sent[:] = responses, []
+                return await ad._send_with_retry(chat_id="s", content=text, reply_to="in")
+
+            async with mod.aiohttp.ClientSession() as ad._session:
+                res = await attempt("hi", (502, "", None), (409, "IDEMPOTENCY_REQUEST_IN_PROGRESS", "0"))
+                assert res.success and len(sent) == 3 and sent[0] == sent[1] == sent[2]
+
+                res = await attempt("hi", (422, "BAD_THING", None))
+                assert not res.success and not res.retryable and "BAD_THING" in res.error and len(sent) == 1
+
+                res = await attempt("hi", *[(500, "", None)] * 3)
+                assert not res.success and not res.retryable and len(sent) == 3  # no resend, no plain fallback
+
+                script[:], sent[:] = [(429, "RATE_LIMITED", "120")], []
+                res = await ad.send("s", "hi")
+                assert res.retryable and res.retry_after == 120 and len(sent) == 1
+
+                long = "word " * 2000
+                res = await attempt(long)
+                assert res.success and len(sent) > 1 and res.message_id == f"m{len(sent)}"
+                assert res.continuation_message_ids == tuple(f"m{n}" for n in range(1, len(sent)))
+                assert all(len(b["content"]["text"]) <= 4000 for _, b in sent) and len({k for k, _ in sent}) == len(sent)
+                assert [("parentMessageId" in b) for _, b in sent] == [True] + [False] * (len(sent) - 1)
+
+                res = await attempt(long, (202, "", None), (400, "NOPE", None))
+                assert not res.success and not res.retryable and res.raw_response == {"partial_overflow": True}
+                assert len(sent) == 2  # the head is never resent
+
+                res = await attempt("  \n ")
+                assert not res.success and sent == []
+
+    asyncio.run(run())
 
 
 def test_unrouted_send_fails(tmp_path, monkeypatch):
