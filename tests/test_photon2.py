@@ -465,6 +465,7 @@ def test_send_retries_and_splits(tmp_path, monkeypatch):
                 script[:], sent[:] = [(429, "RATE_LIMITED", "120")], []
                 res = await ad.send("s", "hi")
                 assert res.retryable and res.retry_after == 120 and len(sent) == 1
+                assert res.error == "flood_control:120"
 
                 long = "word " * 2000
                 res = await attempt(long)
