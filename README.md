@@ -1,6 +1,6 @@
 # hermes-photon2
 
-Hermes Agent platform plugin: iMessage through a **Photon 2.0** project (`api.photon.codes`). Text both ways, plus inbound voice messages.
+Hermes Agent platform plugin: iMessage through a **Photon 2.0** project (`api.photon.codes`). Text both ways, plus inbound voice messages and attachments.
 Inbound over the project's Socket.IO event stream (no webhook, no public URL), outbound via `sendMessage`.
 Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (own `photon2` platform, `PHOTON2_*` env).
 
@@ -22,10 +22,11 @@ Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (o
 
 ## Behaviour
 
-- Static gate before anything reaches the model: project, `imessage`, `sentBy.kind=human`, `receivedBy.kind=agent`, direct space, sender in allowlist, text or voice content only. Everything else is skipped (cursor still advances).
+- Static gate before anything reaches the model: project, `imessage`, `sentBy.kind=human`, `receivedBy.kind=agent`, direct space, sender in allowlist, text, voice, attachment or group content only. Everything else is skipped (cursor still advances).
 - Subscribes with `{startSeq: <saved cursor>, apiVersion: "2026-07-01"}` on every connect, verifies the ack's apiVersion, saves the cursor after each handled event (`$HERMES_HOME/photon2-state.json`, 0600, with reply routes).
 - Sends: one random idempotency key per message, reused when timeouts, 408, 429 and 5xx are retried (3 attempts). Long replies are split at 4000 characters.
 - Voice messages are downloaded into Hermes' audio cache and transcribed by its `stt` provider. Local Whisper needs the `stt-whisper` extra (on NixOS: `extraDependencyGroups`) and defaults to English: set `stt.language: ""` to auto-detect. Replies are text.
+- Photos, videos and files (up to 10 and 100 MB per message) land in Hermes' media caches; a failed one is noted in the text, the rest is delivered.
 - Marks the chat as read when Hermes picks a message up and shows the typing bubble while it works (both best effort).
 - The plugin's own logs never contain keys, message text, handles or names. Hermes' own logs may (e.g. the home channel).
 - One gateway per project (lock). An event whose handling fails 3 times is skipped.
@@ -59,4 +60,4 @@ From a Hermes checkout env (`uv sync --extra messaging --extra daytona --group d
 PYTHONPATH=<hermes>:<this repo> <hermes>/.venv/bin/python -m pytest tests -q
 ```
 
-Covers allowlist/event filtering (phone, email in another case, strangers, groups, agents, other project, other content), voice download, subscribe args, cursor resume, and reply requests against a fake HTTP API.
+Covers allowlist/event filtering (phone, email in another case, strangers, groups, agents, other project, other content), voice and attachment downloads, subscribe args, cursor resume, and reply requests against a fake HTTP API.
