@@ -859,6 +859,84 @@ def test_reaction_needs_a_parent(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("status,code", [(422, "VALIDATION_FAILED"), (404, "PARENT_MESSAGE_NOT_FOUND"), (404, "")])
+def test_refused_parent_is_dropped(tmp_path, monkeypatch, status, code):
+    sent, script = [], []
+    doc = tmp_path / "a.txt"
+    doc.write_text("x")
+
+    async def run():
+        async with TestServer(_media_api(sent, script)) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                script[:] = [("send", status, code)]
+                assert (await ad.send("s", "**hi**", reply_to="pho_msg_gone")).success
+                first, second = [json.loads(b) for _, _, b in sent]
+                assert first.pop("parentMessageId") == "pho_msg_gone" and first == second  # markdown kept
+                assert sent[0][1]["Idempotency-Key"] != sent[1][1]["Idempotency-Key"]
+
+                sent.clear()
+                script[:] = [("send", status, code)]
+                assert (await ad.send_document("s", str(doc), reply_to="pho_msg_gone")).success
+                assert [k for k, _, _ in sent] == ["upload", "send", "send"]
+                first, second = [json.loads(b) for _, _, b in sent[1:]]
+                assert first.pop("parentMessageId") == "pho_msg_gone" and first == second
+
+    asyncio.run(run())
+
+
+def test_refused_content_still_quotes_as_plain_text(tmp_path, monkeypatch):
+    sent, script = [], []
+
+    async def run():
+        async with TestServer(_media_api(sent, script)) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                script[:] = [("send", 422, "INVALID_CONTENT")] * 2  # the markdown, with the quote and without
+                assert (await ad.send("s", "**hi**", reply_to="pho_msg_in")).success
+        assert [(b["content"]["format"], b.get("parentMessageId")) for b in (json.loads(x) for _, _, x in sent)] == [
+            ("markdown", "pho_msg_in"), ("markdown", None), ("plain", "pho_msg_in")]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [408, 409, 429, 500, "timeout"])
+def test_ambiguous_failure_keeps_parent_and_key(tmp_path, monkeypatch, status):
+    monkeypatch.setattr(mod, "SEND_RETRY_DELAY", 0)
+    sent = []
+
+    async def post(request):
+        sent.append((request.headers["Idempotency-Key"], (await request.json()).get("parentMessageId")))
+        code = "IDEMPOTENCY_REQUEST_IN_PROGRESS" if status == 409 else ""
+        return web.json_response({"code": code}, status=status, headers={"Retry-After": "0"})
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                if status == "timeout":
+                    class Timeout:
+                        closed = False
+
+                        def post(self, url, *, headers, json, **kw):
+                            sent.append((headers["Idempotency-Key"], json.get("parentMessageId")))
+                            raise asyncio.TimeoutError
+                    real, ad._session = ad._session, Timeout()
+                    res = await ad.send("s", "**hi**", reply_to="pho_msg_in")
+                    ad._session = real
+                else:
+                    res = await ad.send("s", "**hi**", reply_to="pho_msg_in")
+        assert not res.success and len(sent) == mod.SEND_ATTEMPTS
+        assert set(sent) == {(sent[0][0], "pho_msg_in")}
+
+    asyncio.run(run())
+
+
 def test_react_tool(tmp_path, monkeypatch):
     from gateway.session_context import clear_session_vars, set_session_vars
     posts, space = [], "pho_spc_" + PHONE
