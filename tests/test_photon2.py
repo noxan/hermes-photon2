@@ -431,6 +431,18 @@ def test_send_retries_and_splits(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_registration():
+    seen = {}
+
+    class Ctx:
+        def register_platform(self, **kwargs):
+            seen.update(kwargs)
+
+    mod.register(Ctx())
+    assert seen["pii_safe"] and seen["allowlist_suppresses_pairing"]
+    assert mod.Photon2Adapter.SUPPORTS_MESSAGE_EDITING is False
+
+
 def test_unrouted_send_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)

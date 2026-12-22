@@ -319,6 +319,7 @@ def is_connected(config) -> bool:
 class Photon2Adapter(BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     splits_long_messages = True
+    SUPPORTS_MESSAGE_EDITING = False  # no edit API: streaming must not leave partial messages behind
 
     def __init__(self, config: PlatformConfig, sio_factory=None):
         super().__init__(config=config, platform=Platform("photon2"))
@@ -613,8 +614,9 @@ def register(ctx) -> None:
         standalone_sender_fn=_standalone_send,
         target_ref_syntax_fn=parse_nonempty,
         allowed_users_env="PHOTON2_ALLOWED_USERS",
+        allowlist_suppresses_pairing=True,  # strangers get silence, not a pairing code
         max_message_length=MAX_MESSAGE_LENGTH, emoji="💬",
-        pii_safe=False,
+        pii_safe=True,  # phone numbers / emails: redact session descriptions before they reach the LLM
         platform_hint=(
             "You are chatting over iMessage. Plain text only, no markdown. Keep replies short and conversational."
         ))
