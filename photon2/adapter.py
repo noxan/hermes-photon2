@@ -88,7 +88,8 @@ SEND_ATTEMPTS = 3
 CHUNK_SEND_ATTEMPTS = 6  # for a later part of a split reply: the head is visible and cannot be resent
 SEND_RETRY_DELAY = 1
 SEND_RETRY_AFTER_CAP = 30  # longest Retry-After slept inside a send
-REJECTED_MARKDOWN = {f"HTTP 422 {code}" for code in ("INVALID_CONTENT", "UNSUPPORTED_CONTENT", "VALIDATION_FAILED")}
+# Refused outright, so nothing was accepted and sending something else cannot duplicate a message.
+REJECTED_CONTENT = {f"HTTP 422 {code}" for code in ("INVALID_CONTENT", "UNSUPPORTED_CONTENT", "VALIDATION_FAILED")}
 
 
 class _Fatal(Exception):
@@ -387,6 +388,11 @@ async def _post(session, url, key, kind, build, *, headers=None, timeout=30, att
     return failed, {}
 
 
+def _parent_may_be_refused(error: Optional[str]) -> bool:
+    """A definite refusal that the quoted message can cause (deleted, unknown, of another space)."""
+    return error in REJECTED_CONTENT or bool(re.match(r"HTTP 404\b", error or ""))
+
+
 async def _post_message(session, host, project_id, key, route, content: dict, *, reply_to=None,
                         attempts=SEND_ATTEMPTS) -> SendResult:
     """One message of any content type."""
@@ -397,8 +403,14 @@ async def _post_message(session, host, project_id, key, route, content: dict, *,
     body: Dict[str, Any] = {"spaceId": route["space"], "senderId": route["agent"], "content": content}
     if parent:
         body["parentMessageId"] = parent
-    res, reply = await _post(session, f"{host}/v1/projects/{project_id}/messages", key, "send", lambda: {"json": body},
-                             attempts=attempts)
+    def post():
+        return _post(session, f"{host}/v1/projects/{project_id}/messages", key, "send", lambda: {"json": body},
+                     attempts=attempts)
+
+    res, reply = await post()
+    if parent and content["type"] != "reaction" and _parent_may_be_refused(res.error):
+        del body["parentMessageId"]  # better unquoted than lost
+        res, reply = await post()  # a new idempotency key: nothing was accepted under the first
     res.message_id = reply.get("id")
     return res
 
@@ -417,7 +429,7 @@ async def _send_text(session, host, project_id, key, route, text, *, reply_to=No
         parent, plain = None if i else reply_to, _needs_plain(chunk)
         attempts = CHUNK_SEND_ATTEMPTS if i else SEND_ATTEMPTS
         res = await post(chunk, plain, parent, attempts)
-        if not plain and res.error in REJECTED_MARKDOWN:  # nothing was accepted: once more, as plain text
+        if not plain and res.error in REJECTED_CONTENT:  # nothing was accepted: once more, as plain text
             res = await post(chunk, True, parent, attempts)
         if not res.success:
             if i:  # the head is visible: it must not be sent again
