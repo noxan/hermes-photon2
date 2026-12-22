@@ -161,6 +161,10 @@ def _words(part: dict) -> str:
     return html.unescape(re.sub(r"<[^<>]*>", "", text)) if part.get("format") == "xml" else text
 
 
+def _event_message_id(event) -> str:
+    return _str(_obj(_obj(_obj(event).get("data")).get("object")).get("id"))
+
+
 def _first_word(text: str) -> str:
     return next(iter(text.split(maxsplit=1)), "").lower()
 
@@ -653,6 +657,7 @@ class Photon2Adapter(BasePlatformAdapter):
         self._read_tasks: set = set()
         self._command_tasks: set = set()  # /stop and /deny handled past a download
         self._overtaken: Dict[str, int] = {}  # space -> highest seq of such a command, kept across reconnects
+        self._stops: Dict[str, asyncio.Task] = {}  # message id -> its /stop still running past a download
         self._session = None
         self._task: Optional[asyncio.Task] = None
         self._fatal_task: Optional[asyncio.Task] = None
@@ -741,19 +746,25 @@ class Photon2Adapter(BasePlatformAdapter):
         last_queued = self._state.cursor
         busy = False  # an event is in the worker's hand
         acked_at = 0.0
-        urgent: list = []  # (seq, space, event) of queued /stop and /deny, which must not wait for a download
+        urgent: list = []  # (seq, space, is /stop, event) of queued /stop and /deny, which must not wait for a download
         fetching = False
 
         def expedite():
             while urgent:  # the worker meets them again later
-                seq, space, event = urgent.pop(0)
+                seq, space, stop, event = urgent.pop(0)
                 if seq <= self._state.cursor:  # already handled in order
                     continue
                 # What it overtook must not approve or answer anything when its turn comes.
                 self._overtaken[space] = max(seq, self._overtaken.get(space, 0))
+                msg_id = _event_message_id(event)
+                if msg_id in self._stops:  # redelivered while its first run is still going
+                    continue
                 task = asyncio.create_task(self._handle(event, expedited=True))
                 self._command_tasks.add(task)
                 task.add_done_callback(self._command_done)
+                if stop:
+                    self._stops[msg_id] = task
+                    task.add_done_callback(lambda _, i=msg_id: self._stops.pop(i, None))
 
         def on_fetching(active: bool):
             nonlocal fetching
@@ -817,9 +828,9 @@ class Photon2Adapter(BasePlatformAdapter):
             except asyncio.QueueFull:  # take nothing more (no gaps): drain, then reconnect and replay
                 overflow = True
                 return
-            space = self._urgent_space(event)
+            space, word = self._urgent_command(event)
             if space:
-                urgent.append((seq, space, event))
+                urgent.append((seq, space, word == "/stop", event))
                 if fetching:
                     expedite()
 
@@ -840,6 +851,10 @@ class Photon2Adapter(BasePlatformAdapter):
                 if seq <= self._state.cursor:
                     continue
                 busy = True
+                msg_id = _event_message_id(event)
+                if msg_id in self._stops:  # its second run: after the first, or beside it if that one is stuck
+                    await asyncio.wait({self._stops[msg_id]}, timeout=ABANDON_TIMEOUT)
+                    self._dedup.discard(msg_id)
                 try:
                     await self._handle(event, on_fetching, seq)
                 except Exception as e:
@@ -896,18 +911,22 @@ class Photon2Adapter(BasePlatformAdapter):
             raise failed[0]
         return acked.is_set()
 
-    def _urgent_space(self, event) -> str:
-        """The space of an allowed sender's /stop or /deny (never /approve), else "". Same gate as everything else."""
+    def _urgent_command(self, event) -> tuple:
+        """(space, word) of an allowed sender's /stop or /deny (never /approve), else ("", "").
+
+        Same gate as everything else.
+        """
         try:
             hit = screen_event(event, project_id=self._project_id, allowlist=self._allow, recipient=self._recipient)
         except Exception:
-            return ""
+            return "", ""
         if hit is None:
-            return ""
+            return "", ""
         msg, _, text, attachments = hit
-        urgent = (not attachments and msg["content"].get("type") != "reaction"
-                  and _first_word(text) in ("/stop", "/deny"))
-        return msg["space"]["id"] if urgent else ""
+        word = _first_word(text)
+        if attachments or msg["content"].get("type") == "reaction" or word not in ("/stop", "/deny"):
+            return "", ""
+        return msg["space"]["id"], word
 
     def _command_done(self, task: asyncio.Task) -> None:
         self._command_tasks.discard(task)
@@ -1012,6 +1031,9 @@ class Photon2Adapter(BasePlatformAdapter):
         except BaseException:
             self._dedup.discard(msg_id)
             raise
+        finally:
+            if expedited and stop:  # no mark: /stop is idempotent and must also stop what it overtook
+                self._dedup.discard(msg_id)
 
     # -- outbound -----------------------------------------------------------
 
