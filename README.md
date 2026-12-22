@@ -1,0 +1,59 @@
+# hermes-photon2
+
+Hermes Agent platform plugin: iMessage through a **Photon 2.0** project (`api.photon.codes`). Text only.
+Inbound over the project's Socket.IO event stream (no webhook, no public URL), outbound via `sendMessage`.
+Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (own `photon2` platform, `PHOTON2_*` env).
+
+## Setup
+
+1. Photon dashboard: create a project API key with **project:read** + **project:write** (sends and the event stream). Assign a shared iMessage line to your handle (phone or Apple ID email), then text the line once: a shared line only replies to people who texted first.
+2. Env (`.env` / sops, never in git):
+
+| Var | |
+| --- | --- |
+| `PHOTON2_PROJECT_ID` | `pho_prj_...` |
+| `PHOTON2_API_KEY` | `pho_sk_...` |
+| `PHOTON2_ALLOWED_USERS` | comma-separated senders: E.164 numbers and/or emails (emails case-insensitive). Empty = everything dropped |
+| `PHOTON2_HOME_CHANNEL` | cron/notification target: an allowed handle that has texted the line (or a `pho_spc_...` id) |
+| `PHOTON2_RECIPIENT` | optional: only accept messages sent to this agent line handle |
+| `PHOTON2_API_HOST` | optional, default `https://api.photon.codes` |
+
+3. Enable the plugin: `plugins: {enabled: [photon2]}` in `config.yaml` (user plugins are opt-in).
+
+## Behaviour
+
+- Static gate before anything reaches the model: project, `imessage`, `sentBy.kind=human`, `receivedBy.kind=agent`, direct space, sender in allowlist, text content only. Everything else is skipped (cursor still advances).
+- Subscribes with `{startSeq: <saved cursor>, apiVersion: "2026-07-01"}` on every connect, verifies the ack's apiVersion, saves the cursor after each handled event (`$HERMES_HOME/photon2-state.json`, 0600, with reply routes).
+- Replies: `reply:<message id>` idempotency key for the first send per inbound message, random key for later sends.
+- Never logs keys, message text or handles.
+
+## NixOS
+
+The plugin needs `python-socketio` in Hermes' Python env (aiohttp is already there; socketio only ships with the `daytona` extra).
+
+```nix
+services.hermes-agent = {
+  extraPlugins = [
+    (pkgs.runCommand "photon2" { } ''
+      cp -r ${pkgs.fetchgit {
+        url = "https://github.com/<you>/hermes-photon2"; # or a local path: ${./hermes-photon2}
+        rev = "<commit>";
+        hash = "sha256-...";
+      }}/photon2 $out
+    '')
+  ];
+  extraPythonPackages = [ config.services.hermes-agent.package.python.pkgs.python-socketio ];
+  # fallback if that is not picked up: extraDependencyGroups = [ "daytona" ];
+  environmentFiles = [ config.sops.secrets.hermes-photon2-env.path ];
+};
+```
+
+## Test
+
+From a Hermes checkout env (`uv sync --extra messaging --extra daytona --group dev`):
+
+```sh
+PYTHONPATH=<hermes>:<this repo> <hermes>/.venv/bin/python -m pytest tests -q
+```
+
+Covers allowlist/event filtering (phone, email in another case, strangers, groups, agents, other project, non-text), subscribe args, cursor resume, and reply requests against a fake HTTP API.
