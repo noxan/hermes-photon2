@@ -751,6 +751,15 @@ class Photon2Adapter(BasePlatformAdapter):
             gone.set()
             answered.set()
 
+        warned = False
+
+        def behind(seq):  # a redelivery of the cursor itself is normal; anything older is not
+            nonlocal warned
+            if not warned and type(seq) is int and seq < self._state.cursor:
+                warned = True
+                logger.warning("[%s] the server is at seq %d, behind the saved cursor %d: newer messages may be "
+                               "skipped as already handled", self.name, seq, self._state.cursor)
+
         def on_ack(result=None, *_):
             if not isinstance(result, dict) or result.get("ok") is not True:
                 err = _obj(_obj(result).get("error"))
@@ -767,6 +776,7 @@ class Photon2Adapter(BasePlatformAdapter):
                 end()
                 return
             start = result.get("startSeq")
+            behind(start)
             if self._state.cursor == 0 and type(start) is int and start > 0:
                 self._state.cursor = start
                 self._state.save()
@@ -782,6 +792,7 @@ class Photon2Adapter(BasePlatformAdapter):
         def on_delivery(event=None, meta=None, *_):
             nonlocal last_queued, overflow
             seq = _obj(meta).get("seq")
+            behind(seq)
             if overflow or type(seq) is not int or seq <= last_queued:
                 return
             try:

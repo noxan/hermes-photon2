@@ -1238,3 +1238,22 @@ def test_failed_delivery_is_logged(tmp_path, monkeypatch, caplog):
     asyncio.run(run())
     assert caplog.text.count("RECIPIENT_UNREACHABLE") == 1
     assert "secret" not in caplog.text and "OTHER" not in caplog.text
+
+
+@pytest.mark.parametrize("start,seqs,warnings", [(3, [], 1), (9, [4, 5], 1), (9, [9], 0)])
+def test_server_behind_cursor_warns_once(tmp_path, monkeypatch, caplog, start, seqs, warnings):
+    class Behind(FakeSio):
+        async def emit(self, name, data, callback=None):
+            callback({"ok": True, "apiVersion": data["apiVersion"], "startSeq": start})
+            for seq in seqs:
+                self.h["delivery"](event(f"m{seq}"), {"seq": seq})
+            self.h["disconnect"]()
+
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._sio_factory, ad._state.cursor = Behind, 9
+
+    async def run():
+        await asyncio.wait_for(ad._stream_session(), 2)
+
+    asyncio.run(run())
+    assert caplog.text.count("behind the saved cursor") == warnings and ad._state.cursor == 9
