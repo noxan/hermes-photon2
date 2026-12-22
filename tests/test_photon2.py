@@ -1166,3 +1166,16 @@ def test_only_the_users_words_control(tmp_path, monkeypatch):
         assert [getattr(e, "allow_gateway_control", True) for e in got] == [False, False, True, True]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("fmt,text,words", [
+    ("xml", '<effect name="big">/stop</effect>', "/stop"),
+    ("xml", '<mention handle="+15550000000">@agent</mention> AT&amp;T &lt;b&gt; &amp;lt;', "@agent AT&T <b> &lt;"),
+    ("xml", "<u> </u>", None),
+    ("plain", "<u>a &amp; b</u>", "<u>a &amp; b</u>"),
+])
+def test_xml_text(fmt, text, words):
+    part = {"type": "text", "format": fmt, "text": text}
+    hit = mod.screen_event(event(content=part), project_id=PROJECT, allowlist=ALLOW)
+    assert (hit and hit[2]) == words
+    assert mod._text_of({"content": part}) == (words or (" " if fmt == "xml" else ""))
