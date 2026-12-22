@@ -48,7 +48,10 @@ ALLOW = mod.parse_allowlist(f"{PHONE}, {EMAIL}")
     (event(kind="agent"), False),                              # not a human
     (event(space_kind="group"), False),                        # not a direct space
     (event(project="pho_prj_other"), False),                   # other project
-    (event(content={"type": "attachment", "attachmentId": "a"}), False),
+    (event(content={"type": "attachment", "attachmentId": "a"}), True),
+    (event(content={"type": "attachment", "attachmentId": "é"}), False),                 # ascii ids only
+    (event(content={"type": "group", "parts": [{"type": "attachment", "attachmentId": "../x"}, 5]}), False),
+    (event(content={"type": "group", "parts": "x"}), False),
     (event(content={"type": "voice", "attachmentId": "pho_att_1"}), True),
     (event(content={"type": "attachment", "attachmentId": "pho_att_1", "metadata": {"voice": {}}}), True),
     (event(content={"type": "voice", "attachmentId": "../messages"}), False),
@@ -211,7 +214,7 @@ def test_voice(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
     monkeypatch.setenv("PHOTON2_API_KEY", "pho_sk_x")
     monkeypatch.setenv("PHOTON2_ALLOWED_USERS", PHONE)
-    monkeypatch.setattr(mod, "VOICE_RETRY_DELAY", 0)
+    monkeypatch.setattr(mod, "FETCH_RETRY_DELAY", 0)
     audio, calls = b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 64, []
 
     async def content(request):
@@ -540,3 +543,55 @@ def test_unrouted_send_fails(tmp_path, monkeypatch):
     ad = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
     res = asyncio.run(ad.send("+15551234567", "x"))
     assert not res.success
+
+
+def test_attachments(tmp_path, monkeypatch):
+    png, calls = b"\x89PNG\r\n\x1a\n" + b"0" * 32, []
+    monkeypatch.setattr(mod, "MEDIA_MAX_BYTES", 1000)
+    files = {  # id -> (body, content type, Content-Disposition)
+        "img": (png, "image/png", ""),
+        "doc": (b"%PDF", "application/pdf", 'attachment; filename="../../.ssh/authorized_keys"'),
+        "bad": (b"II*\x00", "image/tiff", 'attachment; filename="a.tiff"'),
+        "big": (b"x" * 2000, "application/zip", ""),
+    }
+
+    async def content(request):
+        calls.append(request.match_info["id"])
+        if request.match_info["id"] not in files:
+            return web.Response(status=404)
+        body, mime, disposition = files[request.match_info["id"]]
+        return web.Response(body=body, content_type=mime,
+                            headers={"Content-Disposition": disposition} if disposition else {})
+
+    def group(msg_id, *parts, **kw):
+        return event(msg_id, content={"type": "group", "parts": [
+            {"type": "text", "text": p[1:]} if p.startswith("=") else {"type": "attachment", "attachmentId": p}
+            for p in parts]}, **kw)
+
+    async def run():
+        app = web.Application()
+        app.router.add_get(f"/v1/projects/{PROJECT}/attachments/{{id}}/content", content)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            got = []
+
+            async def capture(ev):
+                got.append(ev)
+            ad.handle_message = capture
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await ad._handle(group("g0", "=hello", "img", handle="+15559999999"))
+                assert calls == [] and not got  # a stranger's files are never requested
+                await ad._handle(group("g1", "=look", "img", "gone", "doc", "=at these"))
+                await ad._handle(group("g2", "big", "bad"))
+                await ad._handle(group("g3", *["img"] * 12))
+            mixed, capped, many = got
+            assert mixed.text.startswith("look\nat these\n[The user sent an attachment, but it could not")
+            assert mixed.message_type == mod.MessageType.PHOTO and mixed.media_types == ["image/png", "application/pdf"]
+            assert [Path(p).read_bytes() for p in mixed.media_urls] == [png, b"%PDF"]
+            cached = Path(mixed.media_urls[1])
+            assert cached.name.endswith("_authorized_keys") and cached.parent == tmp_path / "cache"
+            assert capped.message_type == mod.MessageType.DOCUMENT and capped.media_types == ["application/octet-stream"]
+            assert "could not be downloaded" in capped.text and Path(capped.media_urls[0]).read_bytes() == b"II*\x00"
+            assert len(many.media_urls) == 10 and many.text == "[2 more attachments were not downloaded.]"
+
+    asyncio.run(run())

@@ -1,4 +1,4 @@
-"""Photon 2.0 iMessage adapter (text, plus inbound voice messages): Socket.IO event stream in, REST sendMessage out.
+"""Photon 2.0 iMessage adapter (text, plus inbound voice messages and attachments): Socket.IO event stream in, REST sendMessage out.
 
 Env (profile-scoped): PHOTON2_PROJECT_ID, PHOTON2_API_KEY, PHOTON2_ALLOWED_USERS (E.164 and/or emails),
 PHOTON2_HOME_CHANNEL (+ _NAME), PHOTON2_RECIPIENT (optional agent handle), PHOTON2_API_HOST.
@@ -28,7 +28,7 @@ except ImportError:
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import get_scoped_secret, seed_extra_from_env, send_error
 from gateway.platforms.base import BasePlatformAdapter, SendResult
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.platforms.media_cache import cache_media_bytes
 from gateway.platforms.helpers import MessageDeduplicator, strip_markdown
 from gateway.platforms.send_targets import parse_nonempty
@@ -46,8 +46,10 @@ BACKOFF_MAX = 60
 RETRY_AFTER_CAP = 300
 TYPING_REFRESH = 10  # Hermes asks every 2 s; the bubble lasts longer than that
 VOICE_MAX_BYTES = 25 * 1024 * 1024
-VOICE_ATTEMPTS = 4
-VOICE_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
+MEDIA_MAX_BYTES = 100 * 1024 * 1024  # all downloads of one inbound message together
+MAX_ATTACHMENTS = 10
+FETCH_ATTEMPTS = 4
+FETCH_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
 DISPATCH_ATTEMPTS = 3
 SEND_ATTEMPTS = 3
 SEND_RETRY_DELAY = 1
@@ -106,9 +108,9 @@ def _str(x) -> str:
 
 
 def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], recipient: str = "") -> Optional[tuple]:
-    """Static allowlist gate. Returns (message, canonical_sender, text, voice_attachment_id) or None.
+    """Static allowlist gate. Returns (message, canonical_sender, text, [(attachment_id, is_voice)]) or None.
 
-    Exactly one of text / voice_attachment_id is set. Nothing else may reach the model.
+    Text or attachments (or both, from a group message) are set. Nothing else may reach the model.
     """
     if not isinstance(event, dict) or event.get("type") != "message.received":
         return None
@@ -138,14 +140,23 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     if canonical is None:
         return None
     content = _obj(msg.get("content"))
-    if content.get("type") == "text" and _str(content.get("text")).strip():
-        return msg, canonical, content["text"], None
-    # iMessage may also deliver a recording as an attachment carrying voice metadata.
-    is_voice = content.get("type") == "voice" or (
-        content.get("type") == "attachment" and "voice" in _obj(content.get("metadata")))
-    if is_voice and re.fullmatch(r"\w+", _str(content.get("attachmentId"))):
-        return msg, canonical, "", content["attachmentId"]
-    return None
+    parts = content.get("parts") if content.get("type") == "group" else [content]
+    texts, attachments, extra = [], [], 0
+    for part in map(_obj, parts if isinstance(parts, list) else []):
+        kind = part.get("type")
+        if kind == "text" and _str(part.get("text")).strip():
+            texts.append(part["text"])
+        elif kind in ("attachment", "voice") and re.fullmatch(r"\w+", _str(part.get("attachmentId")), re.ASCII):
+            if len(attachments) < MAX_ATTACHMENTS:
+                # iMessage may also deliver a recording as an attachment carrying voice metadata.
+                attachments.append((part["attachmentId"], kind == "voice" or "voice" in _obj(part.get("metadata"))))
+            else:
+                extra += 1
+    if not (texts or attachments):
+        return None
+    if extra:
+        texts.append(f"[{extra} more attachments were not downloaded.]")
+    return msg, canonical, "\n".join(texts), attachments
 
 
 def to_plain(text: str) -> str:
@@ -290,32 +301,64 @@ async def _signal(session, url, key, **kw) -> None:
         logger.debug("photon2 signal: %s", type(e).__name__)
 
 
-async def _fetch_voice(session, host, project_id, key, attachment_id) -> Optional[tuple]:
-    """Download a voice message into Hermes' audio cache. Returns (path, mime), or None once it is given up on."""
+def _attachment_name(resp) -> str:
+    """The sender's filename from Content-Disposition, reduced to a short basename; "" when there is none."""
+    disposition = resp.content_disposition
+    name = clean_attachment_filename(disposition.filename if disposition else None)
+    return name.encode("utf-8", "ignore")[-180:].decode("utf-8", "ignore")  # the cache adds a prefix; 255 B limit
+
+
+def _cache_attachment(data: bytes, mime: str, voice: bool, name: str) -> tuple:
+    """(path, mime) in Hermes' media caches."""
+    overrides = {"audio/x-caf": ".caf", "image/heic": ".heic", "image/heif": ".heic"}
+    if voice:  # an audio/* type is what routes the file into speech-to-text
+        mime = mime if mime.startswith("audio/") else "audio/mp4"
+        return cache_media_bytes(data, mime, kind_hint="audio", ext_overrides=overrides), mime
+    try:
+        return cache_media_bytes(data, mime, filename_hint=name, ext_overrides=overrides), mime
+    except ValueError:
+        if not mime.startswith("image/"):
+            raise
+        # Not an image the host accepts (TIFF, an error page, ...): keep it as a file, not as vision input.
+        path = cache_media_bytes(data, mime, filename_hint=name, kind_hint="document", ext_overrides=overrides)
+        return path, "application/octet-stream"
+
+
+async def _fetch(session, host, project_id, key, attachment_id, voice, budget: list) -> Optional[tuple]:
+    """Download one attachment into Hermes' media cache. Returns (path, mime), or None once it is given up on.
+
+    ``budget`` holds the bytes the whole message may still take; concurrent downloads share it.
+    """
     url = f"{host}/v1/projects/{project_id}/attachments/{attachment_id}/content"
-    for attempt in range(VOICE_ATTEMPTS):
+    what = "voice" if voice else "attachment"
+    for attempt in range(FETCH_ATTEMPTS):
         if attempt:
-            await asyncio.sleep(VOICE_RETRY_DELAY)
+            await asyncio.sleep(FETCH_RETRY_DELAY)
+        size, kept = 0, False
         try:
             async with session.get(url, headers={"Authorization": f"Bearer {key}"},
-                                   timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                                   timeout=aiohttp.ClientTimeout(total=60 if voice else 300)) as resp:
                 if resp.status == 200:
                     data = bytearray()
                     async for chunk in resp.content.iter_chunked(65536):
                         data += chunk
-                        if len(data) > VOICE_MAX_BYTES:
-                            logger.warning("photon2 voice download: too large")
+                        size += len(chunk)
+                        budget[0] -= len(chunk)
+                        if budget[0] < 0 or (voice and size > VOICE_MAX_BYTES):
+                            logger.warning("photon2 %s download: too large", what)
                             return None
-                    # An audio/* type is what routes the file into speech-to-text.
-                    mime = resp.content_type if resp.content_type.startswith("audio/") else "audio/mp4"
-                    path = await asyncio.to_thread(cache_media_bytes, bytes(data), mime, kind_hint="audio",
-                                                   ext_overrides={"audio/x-caf": ".caf"})
-                    return path, mime
-                logger.warning("photon2 voice download: HTTP %d", resp.status)
+                    result = await asyncio.to_thread(
+                        _cache_attachment, bytes(data), resp.content_type, voice, _attachment_name(resp))
+                    kept = True
+                    return result
+                logger.warning("photon2 %s download: HTTP %d", what, resp.status)
                 if resp.status not in (408, 409, 429) and resp.status < 500:  # 409 = not ready yet
                     return None
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
-            logger.warning("photon2 voice download: %s", type(e).__name__)
+            logger.warning("photon2 %s download: %s", what, type(e).__name__)
+        finally:
+            if not kept:
+                budget[0] += size
     return None
 
 
@@ -542,7 +585,7 @@ class Photon2Adapter(BasePlatformAdapter):
         if hit is None:
             logger.debug("[%s] event %s dropped by allowlist/filter", self.name, _str(_obj(event).get("id"))[:64])
             return
-        msg, sender, text, voice_id = hit
+        msg, sender, text, attachments = hit
         msg_id = msg["id"]
         if self._dedup.contains(msg_id):
             return
@@ -552,9 +595,25 @@ class Photon2Adapter(BasePlatformAdapter):
         self._read_tasks.add(task)
         task.add_done_callback(self._read_tasks.discard)
         # Before the dedup mark: a disconnect mid-download must leave the event replayable.
-        voice = await _fetch_voice(self._session, self._host, self._project_id, self._key, voice_id) if voice_id else None
-        if voice_id and voice is None:
-            text = "[The user sent a voice message, but it could not be downloaded. Ask them to resend it or type it.]"
+        budget = [MEDIA_MAX_BYTES]
+        fetched = await asyncio.gather(*(
+            _fetch(self._session, self._host, self._project_id, self._key, attachment_id, voice, budget)
+            for attachment_id, voice in attachments))
+        media, notes = [], []
+        for result, (_, voice) in zip(fetched, attachments):
+            if result:
+                path, mime = result
+                media.append((path, mime, MessageType.VOICE if voice else {
+                    "image": MessageType.PHOTO, "video": MessageType.VIDEO, "audio": MessageType.AUDIO,
+                }.get(mime.partition("/")[0], MessageType.DOCUMENT)))
+            elif voice:
+                notes.append("[The user sent a voice message, but it could not be downloaded. Ask them to resend it or type it.]")
+            else:
+                notes.append("[The user sent an attachment, but it could not be downloaded. Ask them to resend it.]")
+        text = "\n".join(x for x in (text, *notes) if x)
+        # The host's convention is the first file's kind. Voice wins: under DOCUMENT it would never be transcribed.
+        kinds = [kind for _, _, kind in media]
+        message_type = MessageType.VOICE if MessageType.VOICE in kinds else (kinds or [MessageType.TEXT])[0]
         space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
         route = {"space": space, "agent": agent}
         self._state.routes[space] = route
@@ -565,8 +624,8 @@ class Photon2Adapter(BasePlatformAdapter):
         except (KeyError, ValueError, AttributeError):
             ts = datetime.now(tz=timezone.utc)
         inbound = MessageEvent(
-            text=text, message_type=MessageType.VOICE if voice else MessageType.TEXT, source=source, message_id=msg_id,
-            media_urls=[voice[0]] if voice else [], media_types=[voice[1]] if voice else [],
+            text=text, message_type=message_type, source=source, message_id=msg_id,
+            media_urls=[path for path, _, _ in media], media_types=[mime for _, mime, _ in media],
             raw_message=None, timestamp=ts)
         if self._dedup.is_duplicate(msg_id):  # claim
             return
@@ -646,7 +705,7 @@ def register(ctx) -> None:
     ctx.register_platform(
         name="photon2", label="iMessage (Photon 2.0)",
         adapter_factory=lambda cfg: Photon2Adapter(cfg),
-        dashboard_description="Chat with Hermes over iMessage through a Photon 2.0 project (text, inbound voice messages).",
+        dashboard_description="Chat with Hermes over iMessage through a Photon 2.0 project (text, voice messages, attachments).",
         check_fn=check_requirements, validate_config=validate_config, is_connected=is_connected,
         required_env=["PHOTON2_PROJECT_ID", "PHOTON2_API_KEY", "PHOTON2_ALLOWED_USERS"],
         install_hint="python-socketio[asyncio_client] and aiohttp (already in Hermes' full environment)",
