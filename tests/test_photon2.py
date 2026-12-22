@@ -3,8 +3,11 @@
 Run inside a Hermes checkout's environment:  PYTHONPATH=<repo>:<hermes> python -m pytest tests -q
 """
 import asyncio
+import json
 import os
+import re
 import sys
+import wave
 from pathlib import Path
 
 import pytest
@@ -487,7 +490,7 @@ def test_registration():
             seen.update(kwargs)
 
     mod.register(Ctx())
-    assert seen["pii_safe"] and seen["allowlist_suppresses_pairing"]
+    assert seen["pii_safe"] and seen["allowlist_suppresses_pairing"] and seen["standalone_send"].media_via_adapter
     assert mod.Photon2Adapter.SUPPORTS_MESSAGE_EDITING is False
 
 
@@ -593,5 +596,110 @@ def test_attachments(tmp_path, monkeypatch):
             assert capped.message_type == mod.MessageType.DOCUMENT and capped.media_types == ["application/octet-stream"]
             assert "could not be downloaded" in capped.text and Path(capped.media_urls[0]).read_bytes() == b"II*\x00"
             assert len(many.media_urls) == 10 and many.text == "[2 more attachments were not downloaded.]"
+
+    asyncio.run(run())
+
+
+def _media_api(sent, script):
+    """Fake upload + send routes. ``script`` holds (status, code) answers handed out before accepting."""
+    def route(kind):
+        async def handle(request):
+            sent.append((kind, request.headers, await request.read()))
+            if script and script[0][0] == kind:
+                status, code = script.pop(0)[1:]
+                return web.json_response({"code": code}, status=status, headers={"Retry-After": "0"})
+            if kind == "upload":
+                return web.json_response({"id": f"pho_att_{len(sent)}"}, status=201)
+            return web.json_response({"id": f"m{len(sent)}"}, status=202)
+        return handle
+    app = web.Application()
+    app.router.add_post(f"/v1/projects/{PROJECT}/attachments", route("upload"))
+    app.router.add_post(f"/v1/projects/{PROJECT}/messages", route("send"))
+    return app
+
+
+def test_send_media(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "UPLOAD_MAX_BYTES", 100)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+    sent, script = [], []
+    png = tmp_path / "doc_0_a.png"
+    png.write_bytes(b"\x89PNG-bytes")
+    for name, body in (("big.bin", b"x" * 101), ("empty.bin", b""), ("v.m4a", b"aac"), ("v.mp3", b"mp3")):
+        (tmp_path / name).write_bytes(body)
+    os.mkfifo(tmp_path / "pipe")
+
+    async def run():
+        async with TestServer(_media_api(sent, script)) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                script[:] = [("upload", 409, "ATTACHMENT_UPLOAD_NOT_READY"), ("send", 409, "ATTACHMENT_NOT_READY")]
+                res = await ad.send_document("s", str(png), caption="look", file_name="../é.png", reply_to="in")
+                assert res.success and [k for k, _, _ in sent] == ["upload", "upload", "send", "send", "send"]
+                (_, h1, b1), (_, h2, b2) = sent[0], sent[1]
+                assert b1 == b2 and h1["Idempotency-Key"] == h2["Idempotency-Key"]
+                assert h1["Idempotency-Key"].startswith("upload:") and h1["Authorization"] == "Bearer pho_sk_x"
+                boundary = h1["Content-Type"].removeprefix("multipart/related; boundary=")
+                assert re.fullmatch("[0-9a-f]{32}", boundary) and "Transfer-Encoding" not in h1
+                assert h1["Content-Length"] == str(len(b1))
+                assert b1 == (f'--{boundary}\r\nContent-Type: application/json\r\n\r\n'
+                              f'{{"contentType": "image/png", "sizeBytes": 10, "filename": "\\u00e9.png"}}\r\n'
+                              f'--{boundary}\r\nContent-Type: image/png\r\n\r\n').encode() + (
+                    png.read_bytes() + f"\r\n--{boundary}--\r\n".encode())
+                attachment, caption = json.loads(sent[2][2]), json.loads(sent[4][2])
+                assert attachment["content"] == {"type": "attachment", "attachmentId": "pho_att_2"}
+                assert attachment["parentMessageId"] == "in"
+                assert caption["content"]["text"] == "look" and "parentMessageId" not in caption
+
+                sent.clear()
+                assert (await ad.send_voice("s", str(tmp_path / "v.m4a"), reply_to="in")).success
+                voice = json.loads(sent[1][2])
+                assert voice["content"]["type"] == "voice" and "parentMessageId" not in voice
+                sent.clear()  # no ffmpeg: an mp3 goes as an ordinary file
+                assert (await ad.send_voice("s", str(tmp_path / "v.mp3"))).success
+                assert json.loads(sent[1][2])["content"]["type"] == "attachment" and b"audio/mpeg" in sent[0][2]
+
+                sent.clear()
+                for bad in ("big.bin", "empty.bin", "missing", "pipe", "."):
+                    res = await ad.send_image_file("s", str(tmp_path / bad))
+                    assert not res.success and str(tmp_path) not in res.error
+                assert not sent and not (await ad.send_video("unknown", str(png))).success
+
+                script[:] = [("send", 400, "NOPE")]  # the file is refused: no caption alone
+                assert not (await ad.send_image("s", "https://x.test/a.png", caption="c")).success
+                assert [k for k, _, _ in sent] == ["upload", "send"]
+                sent.clear()
+                assert (await ad.send_image("s", "https://blocked.test/a.png", caption="c")).success
+                assert [k for k, _, _ in sent] == ["send"] and b"https://blocked.test/a.png" in sent[0][2]
+
+            sent.clear()
+            cfg = PlatformConfig()
+            cfg.extra["api_host"] = str(server.make_url(""))
+            ad._state.save()
+            out = await mod._standalone_send(cfg, "s", "", media_files=[(str(png), False)])
+            assert out["success"] and [k for k, _, _ in sent] == ["upload", "send"]
+            sent.clear()
+            out = await mod._standalone_send(cfg, "s", "hi", media_files=[(str(tmp_path / "missing"), False),
+                                                                          (str(tmp_path / "v.m4a"), True)])
+            assert "1 of 2 files failed" in out["error"] and "text was delivered" in out["error"]
+            assert [k for k, _, _ in sent] == ["send", "upload", "send"]
+            assert json.loads(sent[2][2])["content"]["type"] == "voice"
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(not mod.shutil.which("ffmpeg"), reason="ffmpeg not installed")
+def test_transcode(tmp_path):
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setparams((1, 2, 8000, 0, "NONE", ""))
+        w.writeframes(bytes(1600))
+
+    async def run():
+        out = await mod._to_m4a(str(wav))
+        assert out.endswith(".m4a") and b"ftyp" in Path(out).read_bytes()[:16]
+        os.unlink(out)
+        wav.write_bytes(b"not audio")
+        assert await mod._to_m4a(str(wav)) is None
 
     asyncio.run(run())

@@ -1,4 +1,4 @@
-"""Photon 2.0 iMessage adapter (text, plus inbound voice messages and attachments): Socket.IO event stream in, REST sendMessage out.
+"""Photon 2.0 iMessage adapter (text, voice messages and attachments, both ways): Socket.IO event stream in, REST sendMessage out.
 
 Env (profile-scoped): PHOTON2_PROJECT_ID, PHOTON2_API_KEY, PHOTON2_ALLOWED_USERS (E.164 and/or emails),
 PHOTON2_HOME_CHANNEL (+ _NAME), PHOTON2_RECIPIENT (optional agent handle), PHOTON2_API_HOST.
@@ -6,10 +6,16 @@ Never logs keys, message text, handles or names.
 """
 
 import asyncio
+import io
 import json
 import logging
+import mimetypes
+import os
 import random
 import re
+import shutil
+import stat
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -31,7 +37,7 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.platforms.media_cache import cache_media_bytes
 from gateway.platforms.helpers import MessageDeduplicator, strip_markdown
-from gateway.platforms.send_targets import parse_nonempty
+from gateway.platforms.send_targets import StandaloneSendPolicy, parse_nonempty
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -50,6 +56,11 @@ MEDIA_MAX_BYTES = 100 * 1024 * 1024  # all downloads of one inbound message toge
 MAX_ATTACHMENTS = 10
 FETCH_ATTEMPTS = 4
 FETCH_RETRY_DELAY = 5  # what ATTACHMENT_NOT_READY asks for in Retry-After
+UPLOAD_MAX_BYTES = 100_000_000
+UPLOAD_MIN_RATE = 256 * 1024  # bytes per second, for the upload timeout
+TRANSCODE_TIMEOUT = 60
+AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".m2a", ".wav", ".m4a", ".flac"}  # what Hermes' live route calls voice
+MIME_BY_EXT = {".m4a": "audio/mp4", ".caf": "audio/x-caf", ".heic": "image/heic"}
 DISPATCH_ATTEMPTS = 3
 SEND_ATTEMPTS = 3
 SEND_RETRY_DELAY = 1
@@ -230,15 +241,12 @@ async def _problem_code(resp) -> str:
     return code if re.fullmatch(r"[A-Z_]{1,64}", code) else ""
 
 
-async def _post_message(session, host, project_id, key, route, text, *, reply_to=None) -> SendResult:
-    """One message. Retries reuse the Idempotency-Key and body, so a send that did land is not repeated."""
-    body: Dict[str, Any] = {
-        "spaceId": route["space"], "senderId": route["agent"],
-        "content": {"type": "text", "format": "plain", "text": text},
-    }
-    if reply_to:
-        body["parentMessageId"] = reply_to
-    headers = {"Authorization": f"Bearer {key}", "Idempotency-Key": f"send:{uuid.uuid4().hex}"}
+async def _post(session, url, key, kind, build, *, headers=None, timeout=30) -> tuple:
+    """POST with retries under one Idempotency-Key, so a request that did land is not repeated.
+
+    ``build`` makes the body anew for each attempt. Returns (SendResult, reply JSON).
+    """
+    headers = {**(headers or {}), "Authorization": f"Bearer {key}", "Idempotency-Key": f"{kind}:{uuid.uuid4().hex}"}
     failed = SendResult(success=False, error="not connected")
     for attempt in range(SEND_ATTEMPTS):
         if attempt:
@@ -247,18 +255,18 @@ async def _post_message(session, host, project_id, key, route, text, *, reply_to
             break
         delay = SEND_RETRY_DELAY * 2 ** attempt
         try:
-            async with session.post(f"{host}/v1/projects/{project_id}/messages", json=body, headers=headers,
-                                    allow_redirects=False, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            async with session.post(url, headers=headers, allow_redirects=False,
+                                    timeout=aiohttp.ClientTimeout(total=timeout), **build()) as resp:
                 if resp.status < 300:
                     try:
-                        return SendResult(success=True, message_id=(await resp.json()).get("id"))
+                        return SendResult(success=True), _obj(await resp.json())
                     except Exception:
-                        return SendResult(success=True)
+                        return SendResult(success=True), {}
                 code = await _problem_code(resp)
-                logger.warning("photon2 send failed: HTTP %d %s", resp.status, code)
+                logger.warning("photon2 %s failed: HTTP %d %s", kind, resp.status, code)
                 failed = SendResult(success=False, error=f"HTTP {resp.status} {code}".rstrip())
-                if not (resp.status in (408, 429) or resp.status >= 500
-                        or (resp.status == 409 and code == "IDEMPOTENCY_REQUEST_IN_PROGRESS")):
+                if not (resp.status in (408, 429) or resp.status >= 500 or (resp.status == 409 and code in (
+                        "IDEMPOTENCY_REQUEST_IN_PROGRESS", "ATTACHMENT_UPLOAD_NOT_READY", "ATTACHMENT_NOT_READY"))):
                     break
                 after = resp.headers.get("Retry-After", "")
                 if re.fullmatch(r"[0-9]{1,9}", after):
@@ -268,9 +276,19 @@ async def _post_message(session, host, project_id, key, route, text, *, reply_to
                         break
                     delay = int(after)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            logger.warning("photon2 send failed: %s", type(e).__name__)
+            logger.warning("photon2 %s failed: %s", kind, type(e).__name__)
             failed = SendResult(success=False, error=type(e).__name__)
-    return failed
+    return failed, {}
+
+
+async def _post_message(session, host, project_id, key, route, content: dict, *, reply_to=None) -> SendResult:
+    """One message of any content type."""
+    body: Dict[str, Any] = {"spaceId": route["space"], "senderId": route["agent"], "content": content}
+    if reply_to:
+        body["parentMessageId"] = reply_to
+    res, reply = await _post(session, f"{host}/v1/projects/{project_id}/messages", key, "send", lambda: {"json": body})
+    res.message_id = reply.get("id")
+    return res
 
 
 async def _send_text(session, host, project_id, key, route, text, *, reply_to=None) -> SendResult:
@@ -279,13 +297,102 @@ async def _send_text(session, host, project_id, key, route, text, *, reply_to=No
         return SendResult(success=False, error="empty message")
     ids: list = []
     for i, chunk in enumerate(BasePlatformAdapter.truncate_message(text, MAX_MESSAGE_LENGTH)):
-        res = await _post_message(session, host, project_id, key, route, chunk, reply_to=None if i else reply_to)
+        res = await _post_message(session, host, project_id, key, route,
+                                  {"type": "text", "format": "plain", "text": chunk}, reply_to=None if i else reply_to)
         if not res.success:
             if i:  # the head is visible: it must not be sent again
                 res.retryable, res.retry_after, res.raw_response = False, None, {"partial_overflow": True}
             return res
         ids.append(res.message_id)
     return SendResult(success=True, message_id=ids[-1], continuation_message_ids=tuple(x for x in ids[:-1] if x))
+
+
+def _read_file(path: str, *, check_only=False) -> bytes:
+    """The bytes of a sendable file; OSError / ValueError (never carrying the path into a result) otherwise."""
+    info = os.stat(path)  # before open(): a FIFO would block it
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("not a regular file")
+    if not 0 < info.st_size <= UPLOAD_MAX_BYTES:
+        raise ValueError("empty file" if not info.st_size else "file over 100 MB")
+    if check_only:
+        return b""
+    with open(path, "rb") as f:
+        data = f.read(UPLOAD_MAX_BYTES + 1)
+    if not 0 < len(data) <= UPLOAD_MAX_BYTES:
+        raise ValueError("file changed while reading")
+    return data
+
+
+async def _to_m4a(path: str) -> Optional[str]:
+    """AAC/M4A copy in a temp file (the caller removes it), or None without a working ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    fd, out = tempfile.mkstemp(prefix="photon2-voice-", suffix=".m4a")
+    os.close(fd)
+    proc, done = None, False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", f"file:{os.path.abspath(path)}",
+            "-vn", "-c:a", "aac", "-b:a", "64k", "-f", "ipod", out,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        done = await asyncio.wait_for(proc.wait(), TRANSCODE_TIMEOUT) == 0 and os.path.getsize(out) > 0
+    except (OSError, asyncio.TimeoutError) as e:
+        logger.warning("photon2 voice transcode: %s", type(e).__name__)
+    finally:
+        if proc and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        if not done:
+            os.unlink(out)
+    return out if done else None
+
+
+async def _upload(session, host, project_id, key, data: bytes, name: str, mime: str) -> tuple:
+    """multipart/related: JSON metadata, then the bytes. Returns (SendResult, attachment id)."""
+    boundary = uuid.uuid4().hex
+    meta = json.dumps({"contentType": mime, "sizeBytes": len(data), "filename": name})
+    body = b"".join((
+        f"--{boundary}\r\nContent-Type: application/json\r\n\r\n{meta}\r\n".encode(),
+        f"--{boundary}\r\nContent-Type: {mime}\r\n\r\n".encode(), data, f"\r\n--{boundary}--\r\n".encode()))
+    res, reply = await _post(  # BytesIO has a size, so aiohttp sends Content-Length rather than chunks
+        session, f"{host}/v1/projects/{project_id}/attachments", key, "upload", lambda: {"data": io.BytesIO(body)},
+        headers={"Content-Type": f"multipart/related; boundary={boundary}"}, timeout=30 + len(data) / UPLOAD_MIN_RATE)
+    attachment_id = _str(reply.get("id"))
+    if res.success and not re.fullmatch(r"\w+", attachment_id, re.ASCII):
+        res = SendResult(success=False, error="upload returned no attachment id")
+    return res, attachment_id
+
+
+async def _send_file(session, host, project_id, key, route, path, *, name=None, voice=False,
+                     reply_to=None) -> SendResult:
+    """Upload a file and send it. A voice message must be M4A: anything else is transcoded, or sent as a file."""
+    temp = None
+    try:
+        await asyncio.to_thread(_read_file, path, check_only=True)
+        name = clean_attachment_filename(name or os.path.basename(path)) or "file"
+        if voice and os.path.splitext(path)[1].lower() != ".m4a":
+            temp = await _to_m4a(path)
+            if temp:
+                path, name = temp, os.path.splitext(name)[0] + ".m4a"
+            else:
+                voice = False
+        data = await asyncio.to_thread(_read_file, path)
+    except (OSError, ValueError) as e:
+        reason = str(e) if type(e) is ValueError else "file not readable"
+        logger.warning("photon2 file not sent: %s", type(e).__name__)
+        return SendResult(success=False, error=reason)
+    finally:
+        if temp:
+            os.unlink(temp)
+    ext = os.path.splitext(name)[1].lower() or os.path.splitext(path)[1].lower()
+    mime = MIME_BY_EXT.get(ext) or mimetypes.guess_type("x" + ext)[0] or "application/octet-stream"
+    res, attachment_id = await _upload(session, host, project_id, key, data, name, mime)
+    if not res.success:
+        return res
+    content = {"type": "voice" if voice else "attachment", "attachmentId": attachment_id}
+    # A voice message cannot be a reply.
+    return await _post_message(session, host, project_id, key, route, content, reply_to=None if voice else reply_to)
 
 
 async def _signal(session, url, key, **kw) -> None:
@@ -639,13 +746,61 @@ class Photon2Adapter(BasePlatformAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict] = None) -> SendResult:
+        route, failed = self._outbound(chat_id)
+        return failed or await _send_text(self._session, self._host, self._project_id, self._key, route,
+                                          self.format_message(content), reply_to=reply_to)
+
+    def _outbound(self, chat_id: str) -> tuple:
+        """(route, None), or (None, the failed SendResult)."""
         route = self._state.route(chat_id)
         if route is None:
-            return SendResult(success=False, error="no route: the recipient must text the line first")
+            return None, SendResult(success=False, error="no route: the recipient must text the line first")
         if self._session is None or self._session.closed:
-            return SendResult(success=False, error="not connected")
-        return await _send_text(self._session, self._host, self._project_id, self._key, route,
-                                self.format_message(content), reply_to=reply_to)
+            return None, SendResult(success=False, error="not connected")
+        return route, None
+
+    async def _send_media(self, chat_id, path, caption, reply_to, **kw) -> SendResult:
+        route, failed = self._outbound(chat_id)
+        if failed:
+            return failed
+        res = await _send_file(self._session, self._host, self._project_id, self._key, route, path,
+                               reply_to=reply_to, **kw)
+        # iMessage has no captions: the text follows as its own message. The file is out either way.
+        if res.success and caption and caption.strip():
+            await self.send(chat_id, caption)
+        return res
+
+    async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
+                              reply_to: Optional[str] = None, metadata: Optional[dict] = None, **kwargs) -> SendResult:
+        return await self._send_media(chat_id, image_path, caption, reply_to)
+
+    async def send_video(self, chat_id: str, video_path: str, caption: Optional[str] = None,
+                         reply_to: Optional[str] = None, metadata: Optional[dict] = None, **kwargs) -> SendResult:
+        return await self._send_media(chat_id, video_path, caption, reply_to)
+
+    async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None,
+                            file_name: Optional[str] = None, reply_to: Optional[str] = None,
+                            metadata: Optional[dict] = None, **kwargs) -> SendResult:
+        return await self._send_media(chat_id, file_path, caption, reply_to, name=file_name)
+
+    async def send_voice(self, chat_id: str, audio_path: str, caption: Optional[str] = None,
+                         reply_to: Optional[str] = None, metadata: Optional[dict] = None, **kwargs) -> SendResult:
+        return await self._send_media(chat_id, audio_path, caption, reply_to, voice=True)
+
+    async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None,
+                         reply_to: Optional[str] = None, metadata: Optional[dict] = None) -> SendResult:
+        failed = self._outbound(chat_id)[1]
+        if failed:
+            return failed
+        try:
+            from gateway.platforms.base import cache_image_from_url  # has the host's SSRF guard
+            ext = os.path.splitext(urlsplit(image_url).path)[1].lower()
+            ext = ext if ext in (".png", ".gif", ".webp", ".jpeg") else ".jpg"
+            path = await cache_image_from_url(image_url, ext=ext)
+        except Exception as e:  # could not fetch: send the URL as text
+            logger.warning("photon2 image fetch failed: %s", type(e).__name__)
+            return await super().send_image(chat_id, image_url, caption, reply_to, metadata)
+        return await self._send_media(chat_id, path, caption, reply_to, name="image" + ext)
 
     def _send_retry_is_final(self, result: SendResult) -> bool:
         # _post_message already retried under one key: a resend or plain-text fallback would be a new message.
@@ -694,29 +849,45 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     host = _host(getattr(pconfig, "extra", None))
     if not _secure_host(host):
         return send_error("photon2 standalone send: PHOTON2_API_HOST must be https (http only on loopback)")
+    media = list(media_files or [])
+    text, last, errors = bool(message.strip()), None, []
     async with aiohttp.ClientSession() as session:
-        res = await _send_text(session, host, project_id, key, route, to_plain(message))
-    if not res.success:
-        return send_error(f"photon2 send failed: {res.error}")
-    return {"success": True, "platform": "photon2", "chat_id": chat_id, "message_id": res.message_id}
+        if text or not media:
+            last = await _send_text(session, host, project_id, key, route, to_plain(message))
+            if not last.success:
+                return send_error(f"photon2 send failed: {last.error}")
+        for path, is_voice in media:
+            voice = not force_document and (is_voice or os.path.splitext(path)[1].lower() in AUDIO_EXTS)
+            res = await _send_file(session, host, project_id, key, route, path, voice=voice)
+            if res.success:
+                last = res
+            else:
+                errors.append(res.error)
+    if errors:
+        return send_error(f"photon2 send incomplete: {len(errors)} of {len(media)} files failed ({'; '.join(errors)})"
+                          + (", the text was delivered" if text else ""))
+    return {"success": True, "platform": "photon2", "chat_id": chat_id, "message_id": last.message_id}
 
 
 def register(ctx) -> None:
     ctx.register_platform(
         name="photon2", label="iMessage (Photon 2.0)",
         adapter_factory=lambda cfg: Photon2Adapter(cfg),
-        dashboard_description="Chat with Hermes over iMessage through a Photon 2.0 project (text, voice messages, attachments).",
+        dashboard_description="Chat with Hermes over iMessage through a Photon 2.0 project (text, voice messages, attachments, both ways).",
         check_fn=check_requirements, validate_config=validate_config, is_connected=is_connected,
         required_env=["PHOTON2_PROJECT_ID", "PHOTON2_API_KEY", "PHOTON2_ALLOWED_USERS"],
         install_hint="python-socketio[asyncio_client] and aiohttp (already in Hermes' full environment)",
         env_enablement_fn=_env_enablement,
         cron_deliver_env_var="PHOTON2_HOME_CHANNEL",
         standalone_sender_fn=_standalone_send,
+        # Media through the live adapter, else _standalone_send. Without this, send_message drops a media-only send.
+        standalone_send=StandaloneSendPolicy(media_via_adapter=True),
         target_ref_syntax_fn=parse_nonempty,
         allowed_users_env="PHOTON2_ALLOWED_USERS",
         allowlist_suppresses_pairing=True,  # strangers get silence, not a pairing code
         max_message_length=MAX_MESSAGE_LENGTH, emoji="💬",
         pii_safe=True,  # phone numbers / emails: redact session descriptions before they reach the LLM
         platform_hint=(
-            "You are chatting over iMessage. Plain text only, no markdown. Keep replies short and conversational."
+            "You are chatting over iMessage. Plain text only, no markdown. Keep replies short and conversational. "
+            "To send a file, include MEDIA:/absolute/path/to/file in your reply."
         ))
