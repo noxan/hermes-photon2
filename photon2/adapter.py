@@ -363,7 +363,8 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     if route is None:
         return send_error("photon2 standalone send: no route, the recipient must text the line first")
     async with aiohttp.ClientSession() as session:
-        res = await _post_message(session, _host(getattr(pconfig, "extra", None)), project_id, key, route, message)
+        res = await _post_message(session, _host(getattr(pconfig, "extra", None)), project_id, key, route,
+                                 strip_markdown(message, keep_link_targets=True))
     if not res.success:
         return send_error(f"photon2 send failed: {res.error}")
     return {"success": True, "platform": "photon2", "chat_id": chat_id, "message_id": res.message_id}
