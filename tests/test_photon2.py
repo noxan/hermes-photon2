@@ -145,14 +145,14 @@ def test_stream_and_reply(tmp_path, monkeypatch):
             assert ad._state.cursor == 6  # saved after the stranger's event too (skipped, not replayed)
 
             # reply to the inbound space, then a handle-addressed (home channel) send, then a second reply
-            r1 = await ad.send("pho_spc_me@example.com", "ok", reply_to="m1")
-            r2 = await ad.send(EMAIL.upper(), "**Yes** ([x.com](https://x.com/a)), [docs](https://y.z/b)", reply_to="m1")
+            r1 = await ad.send("pho_spc_me@example.com", "ok", reply_to="pho_msg_1")
+            r2 = await ad.send(EMAIL.upper(), "**Yes** ([x.com](https://x.com/a)), [docs](https://y.z/b)", reply_to="pho_msg_1")
             assert r1.success and r1.message_id == "pho_msg_out" and r2.success
             await ad._session.close()
 
             h1, b1 = sent[0]
             assert h1["Authorization"] == "Bearer pho_sk_x" and h1["Idempotency-Key"].startswith("send:")
-            assert b1 == {"spaceId": "pho_spc_me@example.com", "senderId": "pho_usr_agent", "parentMessageId": "m1",
+            assert b1 == {"spaceId": "pho_spc_me@example.com", "senderId": "pho_usr_agent", "parentMessageId": "pho_msg_1",
                           "content": {"type": "text", "format": "markdown", "text": "ok"}}
             assert sent[1][1]["content"]["text"] == "**Yes** https://x.com/a, docs\nhttps://y.z/b"
             assert sent[1][0]["Idempotency-Key"] != h1["Idempotency-Key"]  # one key per logical message
@@ -450,7 +450,7 @@ def test_send_retries_and_splits(tmp_path, monkeypatch):
 
             async def attempt(text, *responses):
                 script[:], sent[:] = responses, []
-                return await ad._send_with_retry(chat_id="s", content=text, reply_to="in")
+                return await ad._send_with_retry(chat_id="s", content=text, reply_to="pho_msg_in")
 
             async with mod.aiohttp.ClientSession() as ad._session:
                 res = await attempt("hi", (502, "", None), (409, "IDEMPOTENCY_REQUEST_IN_PROGRESS", "0"))
@@ -644,7 +644,7 @@ def test_send_media(tmp_path, monkeypatch):
             ad._state.routes["s"] = {"space": "s", "agent": "a"}
             async with mod.aiohttp.ClientSession() as ad._session:
                 script[:] = [("upload", 409, "ATTACHMENT_UPLOAD_NOT_READY"), ("send", 409, "ATTACHMENT_NOT_READY")]
-                res = await ad.send_document("s", str(png), caption="look", file_name="../é.png", reply_to="in")
+                res = await ad.send_document("s", str(png), caption="look", file_name="../é.png", reply_to="pho_msg_in")
                 assert res.success and [k for k, _, _ in sent] == ["upload", "upload", "send", "send", "send"]
                 (_, h1, b1), (_, h2, b2) = sent[0], sent[1]
                 assert b1 == b2 and h1["Idempotency-Key"] == h2["Idempotency-Key"]
@@ -658,11 +658,11 @@ def test_send_media(tmp_path, monkeypatch):
                     png.read_bytes() + f"\r\n--{boundary}--\r\n".encode())
                 attachment, caption = json.loads(sent[2][2]), json.loads(sent[4][2])
                 assert attachment["content"] == {"type": "attachment", "attachmentId": "pho_att_2"}
-                assert attachment["parentMessageId"] == "in"
+                assert attachment["parentMessageId"] == "pho_msg_in"
                 assert caption["content"]["text"] == "look" and "parentMessageId" not in caption
 
                 sent.clear()
-                assert (await ad.send_voice("s", str(tmp_path / "v.m4a"), reply_to="in")).success
+                assert (await ad.send_voice("s", str(tmp_path / "v.m4a"), reply_to="pho_msg_in")).success
                 voice = json.loads(sent[1][2])
                 assert voice["content"]["type"] == "voice" and "parentMessageId" not in voice
                 sent.clear()  # no ffmpeg: an mp3 goes as an ordinary file
@@ -746,12 +746,12 @@ def test_urls_survive_and_rejected_markdown(tmp_path, monkeypatch):
                 for code in ("INVALID_CONTENT", "UNSUPPORTED_CONTENT", "VALIDATION_FAILED"):
                     sent.clear()
                     script[:] = [("send", 422, code)]
-                    assert (await ad.send("s", "**hi**", reply_to="in")).success
+                    assert (await ad.send("s", "**hi**", reply_to="pho_msg_in")).success
                     bodies = [json.loads(b) for _, _, b in sent]
                     assert [(b["content"]["format"], b["content"]["text"]) for b in bodies] == [
                         ("markdown", "**hi**"), ("plain", "hi")]
                     assert sent[0][1]["Idempotency-Key"] != sent[1][1]["Idempotency-Key"]
-                    assert bodies[1]["parentMessageId"] == "in"
+                    assert bodies[1]["parentMessageId"] == "pho_msg_in"
                 sent.clear()
                 script[:] = [("send", 422, "INVALID_CONTENT")] * 2
                 assert not (await ad.send("s", "**hi**")).success and len(sent) == 2  # plain is tried once
@@ -825,6 +825,40 @@ def test_tapback(tmp_path, monkeypatch):
     assert unknown.text == "[Tapback: 👍 on an unknown message]" and not unknown.reply_to_text
 
 
+def test_foreign_parent_is_left_out(tmp_path, monkeypatch):
+    sent = []
+
+    async def run():
+        async with TestServer(_media_api(sent, [])) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                for foreign in ("automation:1", "pho_msg_", "pho_msg_é", "pho_msg_1\n", "xpho_msg_1"):
+                    sent.clear()
+                    assert (await ad.send("s", "**hi**", reply_to=foreign)).success
+                    assert [json.loads(b) for _, _, b in sent] == [{
+                        "spaceId": "s", "senderId": "a",
+                        "content": {"type": "text", "format": "markdown", "text": "**hi**"}}]
+
+    asyncio.run(run())
+
+
+def test_reaction_needs_a_parent(tmp_path, monkeypatch):
+    sent = []
+    reaction = {"type": "reaction", "kind": "emoji", "reaction": "👍"}
+
+    async def run():
+        async with TestServer(_media_api(sent, [])) as server:
+            host, route = str(server.make_url("")).rstrip("/"), {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as session:
+                for parent in (None, "", "automation:1"):
+                    res = await mod._post_message(session, host, PROJECT, "pho_sk_x", route, reaction, reply_to=parent)
+                    assert not res.success and res.error == "there is no message to react to"
+        assert sent == []
+
+    asyncio.run(run())
+
+
 def test_react_tool(tmp_path, monkeypatch):
     from gateway.session_context import clear_session_vars, set_session_vars
     posts, space = [], "pho_spc_" + PHONE
@@ -849,6 +883,8 @@ def test_react_tool(tmp_path, monkeypatch):
             ad._state.save()
             refused = [await react("👍", platform="telegram"), await react("👍", message_id=""),
                        await react("👍", chat="pho_spc_unknown")]
+            foreign = await react("👍", message_id="automation_1")
+            assert foreign == {"error": "imessage_react: there is no message to react to"}
             for bad in ("", "ok", "a", "1", "👍👍", "🏽", "👍 yes", "🇩🇪🇩🇪", "👨\u200d" * 20, None, 5):
                 refused.append(await react(bad))
             assert all("error" in r for r in refused) and posts == []
