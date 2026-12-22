@@ -1113,3 +1113,28 @@ def test_stop_overtakes_a_download(tmp_path, monkeypatch, late):
                 assert session.done() and not ad._command_tasks
 
     asyncio.run(run())
+
+
+def test_download_does_not_follow_redirects(tmp_path, monkeypatch):
+    followed = []
+
+    async def content(request):
+        raise web.HTTPFound("/v1/projects/%s/elsewhere" % PROJECT)
+
+    async def elsewhere(request):
+        followed.append(request.headers.get("Authorization"))
+        return web.Response(body=b"secret")
+
+    async def run():
+        async with TestServer(_files(("attachments/{id}/content", content), ("elsewhere", elsewhere))) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            got = []
+
+            async def capture(ev):
+                got.append(ev)
+            ad.handle_message = capture
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await ad._handle(event("r1", content={"type": "attachment", "attachmentId": "a"}))
+            assert followed == [] and not got[0].media_urls and "could not be downloaded" in got[0].text
+
+    asyncio.run(run())

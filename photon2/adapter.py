@@ -546,7 +546,7 @@ async def _fetch(session, host, project_id, key, attachment_id, voice, budget: l
             break
         size, kept = 0, False
         try:
-            async with session.get(url, headers={"Authorization": f"Bearer {key}"},
+            async with session.get(url, headers={"Authorization": f"Bearer {key}"}, allow_redirects=False,
                                    timeout=aiohttp.ClientTimeout(total=min(left, 60) if voice else left)) as resp:
                 if resp.status == 200:
                     data = bytearray()
