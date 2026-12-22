@@ -26,6 +26,7 @@ Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (o
 - Subscribes with `{startSeq: <saved cursor>, apiVersion: "2026-07-01"}` on every connect, verifies the ack's apiVersion, saves the cursor after each handled event (`$HERMES_HOME/photon2-state.json`, 0600, with reply routes).
 - Replies: `reply:<message id>` idempotency key for the first send per inbound message, random key for later sends.
 - Voice messages are downloaded into Hermes' audio cache and transcribed by its `stt` provider. Local Whisper needs the `stt-whisper` extra (on NixOS: `extraDependencyGroups`) and defaults to English: set `stt.language: ""` to auto-detect. Replies are text.
+- Marks the chat as read when Hermes picks a message up and shows the typing bubble while it works (both best effort).
 - Never logs keys, message text or handles.
 
 ## NixOS
