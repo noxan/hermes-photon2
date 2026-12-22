@@ -106,6 +106,12 @@ def screen_event(event: dict, *, project_id: str, allowlist: Dict[str, str], rec
     return None
 
 
+def to_plain(text: str) -> str:
+    """Markdown -> plain text. iMessage auto-links bare URLs only, so links keep their target."""
+    text = re.sub(r"\(\[[^\]]+\]\((https?://[^)\s]+)\)\)", r"\1", text)  # "([site](url))" citations -> url
+    return strip_markdown(text, keep_link_targets=True)
+
+
 def _creds() -> tuple:
     return (get_scoped_secret("PHOTON2_PROJECT_ID", "").strip(), get_scoped_secret("PHOTON2_API_KEY", "").strip())
 
@@ -381,11 +387,11 @@ class Photon2Adapter(BasePlatformAdapter):
         if reply_to and reply_to not in self._replied:  # one reply:<id> key per inbound; later sends are new
             self._replied.add(reply_to)
             idem = f"reply:{reply_to}"
-        return await _post_message(self._session, self._host, self._project_id, self._key, route, content,
+        return await _post_message(self._session, self._host, self._project_id, self._key, route, self.format_message(content),
                                    reply_to=reply_to, idem=idem)
 
     def format_message(self, content: str) -> str:
-        return strip_markdown(content, keep_link_targets=True)  # iMessage auto-links bare URLs only
+        return to_plain(content)
 
     async def get_chat_info(self, chat_id: str) -> dict:
         return {"name": chat_id, "type": "dm"}
@@ -410,7 +416,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         return send_error("photon2 standalone send: no route, the recipient must text the line first")
     async with aiohttp.ClientSession() as session:
         res = await _post_message(session, _host(getattr(pconfig, "extra", None)), project_id, key, route,
-                                 strip_markdown(message, keep_link_targets=True))
+                                 to_plain(message))
     if not res.success:
         return send_error(f"photon2 send failed: {res.error}")
     return {"success": True, "platform": "photon2", "chat_id": chat_id, "message_id": res.message_id}
