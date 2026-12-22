@@ -1288,3 +1288,10 @@ def test_client_leaves_sigint_alone(tmp_path, monkeypatch):
     _adapter(tmp_path, monkeypatch)  # sets the environment
     mod.Photon2Adapter(PlatformConfig(enabled=True))._sio_factory()
     assert seen == {"reconnection": False, "handle_sigint": False}
+
+
+def test_non_ascii_handle_matches_nobody():
+    allow = mod.parse_allowlist("rick@example.com")
+    assert mod.screen_event(event(handle="RICK@example.com"), project_id=PROJECT, allowlist=allow)
+    assert mod.screen_event(event(handle="ric\u212a@example.com"), project_id=PROJECT, allowlist=allow) is None
+    assert mod.normalize_handle("ric\u212a@example.com") == ""
