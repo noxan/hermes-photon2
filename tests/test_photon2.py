@@ -478,6 +478,14 @@ def test_send_retries_and_splits(tmp_path, monkeypatch):
                 assert not res.success and not res.retryable and res.raw_response == {"partial_overflow": True}
                 assert len(sent) == 2  # the head is never resent
 
+                script[:], sent[:] = [(202, "", None)] + [(503, "", None)] * 5, []
+                res = await ad.send("s", long)  # a later part gets more tries, all under one key
+                assert res.success and len({k for k, _ in sent[1:7]}) == 1
+
+                script[:], sent[:] = [(202, "", None)] + [(503, "", None)] * 9, []
+                res = await ad.send("s", long)
+                assert res.raw_response == {"partial_overflow": True} and len(sent) == 7
+
                 res = await attempt("  \n ")
                 assert not res.success and sent == []
 

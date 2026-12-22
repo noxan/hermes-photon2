@@ -83,6 +83,7 @@ _PICTOGRAPH = ("(?:[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u21aa\u231a-\u23
 ONE_EMOJI = re.compile("[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f|"
                        f"{_PICTOGRAPH}(?:\u200d{_PICTOGRAPH})*")
 SEND_ATTEMPTS = 3
+CHUNK_SEND_ATTEMPTS = 6  # for a later part of a split reply: the head is visible and cannot be resent
 SEND_RETRY_DELAY = 1
 SEND_RETRY_AFTER_CAP = 30  # longest Retry-After slept inside a send
 REJECTED_MARKDOWN = {f"HTTP 422 {code}" for code in ("INVALID_CONTENT", "UNSUPPORTED_CONTENT", "VALIDATION_FAILED")}
@@ -334,19 +335,19 @@ async def _problem_code(resp) -> str:
     return code if re.fullmatch(r"[A-Z_]{1,64}", code) else ""
 
 
-async def _post(session, url, key, kind, build, *, headers=None, timeout=30) -> tuple:
+async def _post(session, url, key, kind, build, *, headers=None, timeout=30, attempts=SEND_ATTEMPTS) -> tuple:
     """POST with retries under one Idempotency-Key, so a request that did land is not repeated.
 
     ``build`` makes the body anew for each attempt. Returns (SendResult, reply JSON).
     """
     headers = {**(headers or {}), "Authorization": f"Bearer {key}", "Idempotency-Key": f"{kind}:{uuid.uuid4().hex}"}
     failed = SendResult(success=False, error="not connected")
-    for attempt in range(SEND_ATTEMPTS):
+    for attempt in range(attempts):
         if attempt:
             await asyncio.sleep(delay)
         if getattr(session, "closed", False):  # disconnected meanwhile
             break
-        delay = SEND_RETRY_DELAY * 2 ** attempt
+        delay = min(SEND_RETRY_DELAY * 2 ** attempt, SEND_RETRY_AFTER_CAP)
         try:
             async with session.post(url, headers=headers, allow_redirects=False,
                                     timeout=aiohttp.ClientTimeout(total=timeout), **build()) as resp:
@@ -375,12 +376,14 @@ async def _post(session, url, key, kind, build, *, headers=None, timeout=30) -> 
     return failed, {}
 
 
-async def _post_message(session, host, project_id, key, route, content: dict, *, reply_to=None) -> SendResult:
+async def _post_message(session, host, project_id, key, route, content: dict, *, reply_to=None,
+                        attempts=SEND_ATTEMPTS) -> SendResult:
     """One message of any content type."""
     body: Dict[str, Any] = {"spaceId": route["space"], "senderId": route["agent"], "content": content}
     if reply_to:
         body["parentMessageId"] = reply_to
-    res, reply = await _post(session, f"{host}/v1/projects/{project_id}/messages", key, "send", lambda: {"json": body})
+    res, reply = await _post(session, f"{host}/v1/projects/{project_id}/messages", key, "send", lambda: {"json": body},
+                             attempts=attempts)
     res.message_id = reply.get("id")
     return res
 
@@ -391,15 +394,16 @@ async def _send_text(session, host, project_id, key, route, text, *, reply_to=No
         return SendResult(success=False, error="empty message")
     ids: list = []
 
-    async def post(chunk, plain, parent):
+    async def post(chunk, plain, parent, attempts):
         content = {"type": "text", "format": "plain" if plain else "markdown", "text": to_plain(chunk) if plain else chunk}
-        return await _post_message(session, host, project_id, key, route, content, reply_to=parent)
+        return await _post_message(session, host, project_id, key, route, content, reply_to=parent, attempts=attempts)
 
     for i, chunk in enumerate(BasePlatformAdapter.truncate_message(text, MAX_MESSAGE_LENGTH)):
         parent, plain = None if i else reply_to, _needs_plain(chunk)
-        res = await post(chunk, plain, parent)
+        attempts = CHUNK_SEND_ATTEMPTS if i else SEND_ATTEMPTS
+        res = await post(chunk, plain, parent, attempts)
         if not plain and res.error in REJECTED_MARKDOWN:  # nothing was accepted: once more, as plain text
-            res = await post(chunk, True, parent)
+            res = await post(chunk, True, parent, attempts)
         if not res.success:
             if i:  # the head is visible: it must not be sent again
                 res.retryable, res.retry_after, res.raw_response = False, None, {"partial_overflow": True}
