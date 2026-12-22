@@ -819,3 +819,76 @@ def test_tapback(tmp_path, monkeypatch):
     assert (ours.reply_to_message_id, ours.reply_to_is_own_message, ours.reply_anchor_override) == ("ours", True, "")
     assert ours.reply_to_text.startswith("Ship it?") and len(ours.reply_to_text) == mod.QUOTE_MAX
     assert unknown.text == "[Tapback: 👍 on an unknown message]" and not unknown.reply_to_text
+
+
+def test_react_tool(tmp_path, monkeypatch):
+    from gateway.session_context import clear_session_vars, set_session_vars
+    posts, space = [], "pho_spc_" + PHONE
+
+    async def post(request):
+        posts.append(await request.json())
+        return web.json_response({"id": "pho_msg_r"}, status=202)
+
+    async def react(emoji, platform="photon2", message_id="pho_msg_1", chat=space):
+        tokens = set_session_vars(platform=platform, chat_id=chat, message_id=message_id)
+        try:
+            return json.loads(await mod._react({"emoji": emoji}))
+        finally:
+            clear_session_vars(tokens)
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes[space] = {"space": space, "agent": AGENT["id"]}
+            ad._state.save()
+            refused = [await react("👍", platform="telegram"), await react("👍", message_id=""),
+                       await react("👍", chat="pho_spc_unknown")]
+            for bad in ("", "ok", "a", "1", "👍👍", "🏽", "👍 yes", "🇩🇪🇩🇪", "👨\u200d" * 20, None, 5):
+                refused.append(await react(bad))
+            assert all("error" in r for r in refused) and posts == []
+            good = ["😂", "❤️", "👍🏽", "👩🏽\u200d💻", "🏳️\u200d🌈", "🇩🇪", "1️⃣", "‼️"]
+            assert [await react(e) for e in good] == [{"success": True}] * len(good)
+            assert posts[0] == {"spaceId": space, "senderId": AGENT["id"], "parentMessageId": "pho_msg_1",
+                                "content": {"type": "reaction", "kind": "emoji", "reaction": "😂"}}
+            assert posts[1]["content"] == {"type": "reaction", "kind": "native", "reaction": "love"}
+            assert [p["content"]["reaction"] for p in posts[2:]] == good[2:]
+
+            # the turn's own message wins over the session env; a tapback turn has nothing to react to
+            got = []
+
+            async def capture(ev):
+                got.append(ev)
+            ad.handle_message = capture
+            await ad._handle(event("pho_msg_2"))
+            await ad.on_processing_start(got[0])
+            assert await react("👍") == {"success": True} and posts[-1]["parentMessageId"] == "pho_msg_2"
+            got[0].reply_anchor_override = ""
+            await ad.on_processing_start(got[0])
+            assert "error" in await react("👍")
+
+    asyncio.run(run())
+
+
+def test_register_tool_optional():
+    platforms, tools = [], []
+
+    class NoTools:
+        def register_platform(self, **kwargs):
+            platforms.append(kwargs)
+
+    class Refusing(NoTools):
+        def register_tool(self, **kwargs):
+            raise PermissionError("no")
+
+    class Ctx(NoTools):
+        def register_tool(self, **kwargs):
+            tools.append(kwargs)
+
+    for ctx in (NoTools(), Refusing(), Ctx()):
+        mod.register(ctx)
+    assert len(platforms) == 3
+    (tool,) = tools
+    assert tool["name"] == "imessage_react" and tool["is_async"] and tool["default_platforms"] == ("photon2",)
+    assert tool["schema"]["parameters"]["required"] == ["emoji"]

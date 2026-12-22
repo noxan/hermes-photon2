@@ -18,6 +18,7 @@ import stat
 import tempfile
 import time
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -38,6 +39,7 @@ from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_
 from gateway.platforms.media_cache import cache_media_bytes
 from gateway.platforms.helpers import MessageDeduplicator, strip_markdown
 from gateway.platforms.send_targets import StandaloneSendPolicy, parse_nonempty
+from gateway.session_context import get_session_env
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -70,6 +72,15 @@ TAPBACKS = ("👍", "👎", "❓")  # the only ones that say something on their 
 # Native names: only "love" is documented, so these spellings are unverified guesses.
 NATIVE_TAPBACKS = {"like": "👍", "thumbsup": "👍", "dislike": "👎", "thumbsdown": "👎", "question": "❓",
                    "questionmark": "❓"}
+# One emoji: a flag, keycap, tag flag, or pictographs (with skin tone) joined by ZWJ.
+_PICTOGRAPH = ("(?:[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u21aa\u231a-\u23fa\u24c2\u25aa-\u27bf\u2934\u2935"
+               "\u2b05-\u2b55\u3030\u303d\u3297\u3299\U0001f000-\U0001f1e5\U0001f200-\U0001f3fa\U0001f400-\U0001faff]"
+               "\ufe0f?[\U0001f3fb-\U0001f3ff]?)")
+ONE_EMOJI = re.compile("[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f|"
+                       f"{_PICTOGRAPH}(?:\u200d{_PICTOGRAPH})*")
+# message_id of the turn being run ("" = nothing to react to). The session env keeps the first message's id
+# when a queued follow-up runs inside that turn, so the processing hook is the better source.
+_ANSWERING: ContextVar[Optional[str]] = ContextVar("photon2_answering", default=None)
 SEND_ATTEMPTS = 3
 SEND_RETRY_DELAY = 1
 SEND_RETRY_AFTER_CAP = 30  # longest Retry-After slept inside a send
@@ -844,7 +855,8 @@ class Photon2Adapter(BasePlatformAdapter):
         route = {"space": space, "agent": agent}
         self._state.routes[space] = route
         self._state.routes[normalize_handle(sender)] = route
-        source = self.build_source(chat_id=space, chat_type="dm", user_id=sender, message_id=msg_id)
+        source = self.build_source(chat_id=space, chat_type="dm", user_id=sender,
+                                   message_id=None if extra else msg_id)  # a tapback takes no tapback
         try:
             ts = datetime.fromisoformat(msg["createdAt"].replace("Z", "+00:00"))
         except (KeyError, ValueError, AttributeError):
@@ -860,6 +872,10 @@ class Photon2Adapter(BasePlatformAdapter):
         except BaseException:  # a failed or cancelled handoff must stay replayable
             self._dedup.discard(msg_id)
             raise
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        tapback = event.reply_anchor_override == ""
+        _ANSWERING.set("" if tapback or event.internal else event.message_id)
 
     # -- outbound -----------------------------------------------------------
 
@@ -988,6 +1004,45 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     return {"success": True, "platform": "photon2", "chat_id": chat_id, "message_id": last.message_id}
 
 
+REACT_SCHEMA = {
+    "name": "imessage_react",
+    "description": ("Put an iMessage tapback on the message you are answering. Use it sparingly: when a tapback alone "
+                    "answers better than words, or to add warmth. Your reply is still sent afterwards, so after a "
+                    "tapback that says it all, keep the reply to a few words."),
+    "parameters": {"type": "object", "required": ["emoji"],
+                   "properties": {"emoji": {"type": "string", "description": "Exactly one emoji"}}},
+}
+
+
+async def _react(args: dict, **_) -> str:
+    """The imessage_react tool: only ever on the message being answered."""
+    def fail(why):
+        return json.dumps({"error": f"imessage_react: {why}"})
+
+    emoji = _str(args.get("emoji")).strip()
+    if get_session_env("HERMES_SESSION_PLATFORM") != "photon2":
+        return fail("only works in an iMessage (photon2) conversation")
+    if len(emoji) > 32 or not ONE_EMOJI.fullmatch(emoji):
+        return fail("emoji must be exactly one emoji")
+    chat, message_id = get_session_env("HERMES_SESSION_CHAT_ID"), _ANSWERING.get()
+    if message_id is None:
+        message_id = get_session_env("HERMES_SESSION_MESSAGE_ID")
+    if not (chat and re.fullmatch(r"\w+", message_id, re.ASCII)):
+        return fail("there is no message to react to")
+    project_id, key = _creds()
+    if not (DEPS_AVAILABLE and project_id and key):
+        return fail("not configured")
+    route = _State(_state_path(), project_id).route(chat)
+    host = _host()
+    if route is None or not _secure_host(host):
+        return fail("no route for this chat, or PHOTON2_API_HOST is not https")
+    heart = emoji in ("❤", "❤️")  # the documented form of a heart is the native "love"
+    content = {"type": "reaction", "kind": "native" if heart else "emoji", "reaction": "love" if heart else emoji}
+    async with aiohttp.ClientSession() as session:  # not the adapter's: this may be another event loop
+        res = await _post_message(session, host, project_id, key, route, content, reply_to=message_id)
+    return json.dumps({"success": True}) if res.success else fail(res.error)
+
+
 def register(ctx) -> None:
     ctx.register_platform(
         name="photon2", label="iMessage (Photon 2.0)",
@@ -1011,3 +1066,8 @@ def register(ctx) -> None:
             "Write links as bare URLs. Keep replies short and conversational. "
             "To send a file, include MEDIA:/absolute/path/to/file in your reply."
         ))
+    try:  # the platform must come up even where the tool cannot
+        ctx.register_tool(name="imessage_react", toolset="photon2", schema=REACT_SCHEMA, handler=_react,
+                          check_fn=check_requirements, is_async=True, emoji="👍", default_platforms=("photon2",))
+    except Exception as e:
+        logger.warning("photon2: imessage_react not registered: %s", type(e).__name__)
