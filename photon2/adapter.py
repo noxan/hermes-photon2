@@ -50,6 +50,7 @@ DEFAULT_HOST = "https://api.photon.codes"
 MAX_MESSAGE_LENGTH = 4000
 QUEUE_MAX = 128
 SUBSCRIBE_TIMEOUT = 10
+ABANDON_TIMEOUT = 10  # for a cancelled task to unwind, before it is left behind
 BACKOFF_MAX = 60
 RETRY_AFTER_CAP = 300
 TYPING_REFRESH = 10  # Hermes asks every 2 s; the bubble lasts longer than that
@@ -102,6 +103,19 @@ class _Refused(Exception):
 def _tag(value) -> str:
     """Bounded, printable form of a server-provided code or reason, for logs."""
     return "".join(c for c in _str(value)[:100] if c.isprintable())
+
+
+async def _bounded(aw, timeout: float) -> asyncio.Future:
+    """``aw`` for at most ``timeout``, then cancelled. Returns even if it swallows the cancel (wait_for would not)."""
+    task = asyncio.ensure_future(aw)
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())  # retrieved, so never dumped by asyncio
+    try:
+        await asyncio.wait({task}, timeout=timeout)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=ABANDON_TIMEOUT)
+    return task
 
 
 def normalize_handle(raw: str) -> str:
@@ -775,10 +789,13 @@ class Photon2Adapter(BasePlatformAdapter):
         worker_task = asyncio.create_task(worker())
         worker_task.add_done_callback(worker_done)
         try:
-            await sio.connect(
+            connecting = await _bounded(sio.connect(  # wait_timeout does not cover a missing Engine.IO OPEN
                 self._host, socketio_path=f"/v1/projects/{self._project_id}/events/ws",
                 transports=["websocket"], headers={"Authorization": f"Bearer {self._key}"},
-                wait_timeout=SUBSCRIBE_TIMEOUT)
+                wait_timeout=SUBSCRIBE_TIMEOUT), 3 * SUBSCRIBE_TIMEOUT)
+            if connecting.cancelled() or not connecting.done():
+                raise _Refused("connect timed out: no handshake from the server")
+            connecting.result()
             try:
                 await asyncio.wait_for(answered.wait(), SUBSCRIBE_TIMEOUT)
             except asyncio.TimeoutError:
@@ -790,10 +807,7 @@ class Photon2Adapter(BasePlatformAdapter):
                 self._mark_degraded()
             worker_task.cancel()
             await asyncio.gather(worker_task, return_exceptions=True)
-            try:
-                await sio.disconnect()
-            except Exception:
-                pass
+            await _bounded(sio.disconnect(), ABANDON_TIMEOUT)
         if failed:
             raise failed[0]
         return acked.is_set()
