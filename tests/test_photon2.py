@@ -1280,3 +1280,11 @@ def test_backoff_resets_only_after_a_stable_session(tmp_path, monkeypatch, stabl
     monkeypatch.setattr(mod.asyncio, "sleep", record)
     asyncio.run(ad._run())
     assert slept == delays
+
+
+def test_client_leaves_sigint_alone(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(mod.socketio, "AsyncClient", lambda **kw: seen.update(kw))
+    _adapter(tmp_path, monkeypatch)  # sets the environment
+    mod.Photon2Adapter(PlatformConfig(enabled=True))._sio_factory()
+    assert seen == {"reconnection": False, "handle_sigint": False}
