@@ -284,6 +284,12 @@ class Photon2Adapter(BasePlatformAdapter):
         self._failures: Dict[int, int] = {}  # seq -> failed dispatch attempts
         self._session = None
         self._task: Optional[asyncio.Task] = None
+        self._fatal_task: Optional[asyncio.Task] = None
+        self._acked = False  # the current stream session is subscribed
+
+    @property
+    def send_path_degraded(self) -> bool:  # publishes "retrying", not "connected", until a subscribe is acked
+        return not self._acked
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -299,10 +305,16 @@ class Photon2Adapter(BasePlatformAdapter):
             logger.warning("[%s] PHOTON2_ALLOWED_USERS has no usable entry: every message will be dropped", self.name)
         if self._recipient and not normalize_handle(self._recipient):
             logger.warning("[%s] PHOTON2_RECIPIENT is not an email or phone number: every message will be dropped", self.name)
-        self._session = aiohttp.ClientSession()
-        self._task = asyncio.create_task(self._run())
-        self._mark_connected()
-        self._wire_plugin_handlers(None)
+        if not self._acquire_platform_lock("photon2", self._project_id, "Photon 2.0 project"):
+            return False  # another gateway already consumes this project's stream
+        try:
+            self._session = aiohttp.ClientSession()
+            self._mark_connected()
+            self._task = asyncio.create_task(self._run())
+            self._wire_plugin_handlers(None)
+        except BaseException:
+            await self.disconnect()
+            raise
         return True
 
     async def disconnect(self) -> None:
@@ -315,6 +327,7 @@ class Photon2Adapter(BasePlatformAdapter):
         if self._session:
             await self._session.close()
             self._session = None
+        self._release_platform_lock()
 
     # -- inbound ------------------------------------------------------------
 
@@ -330,6 +343,8 @@ class Photon2Adapter(BasePlatformAdapter):
             except _Fatal as e:
                 logger.error("[%s] stopping: %s", self.name, e)
                 self._set_fatal_error("photon2_fatal", str(e), retryable=False)
+                # Detached: the gateway's handler calls disconnect(), which cancels this task.
+                self._fatal_task = asyncio.create_task(self._notify_fatal_error())
                 return
             except _Refused as e:
                 logger.warning("[%s] %s", self.name, e)
@@ -373,6 +388,9 @@ class Photon2Adapter(BasePlatformAdapter):
                 self._state.save()
             acked.set()
             answered.set()
+            self._acked = True
+            if self._running:  # never revive a disconnected adapter
+                self._mark_connected()
 
         async def on_connect():
             await sio.emit("subscribe", {"startSeq": self._state.cursor, "apiVersion": API_VERSION}, callback=on_ack)
@@ -433,6 +451,9 @@ class Photon2Adapter(BasePlatformAdapter):
                 raise _Refused("no subscribe ack") from None
             await gone.wait()
         finally:
+            self._acked = False
+            if acked.is_set() and self._running:
+                self._mark_degraded()
             worker_task.cancel()
             await asyncio.gather(worker_task, return_exceptions=True)
             try:
