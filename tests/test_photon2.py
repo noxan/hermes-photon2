@@ -127,7 +127,7 @@ def test_stream_and_reply(tmp_path, monkeypatch):
 
             # reply to the inbound space, then a handle-addressed (home channel) send, then a second reply
             r1 = await ad.send("pho_spc_me@example.com", "ok", reply_to="m1")
-            r2 = await ad.send(EMAIL.upper(), "again", reply_to="m1")
+            r2 = await ad.send(EMAIL.upper(), "**Yes** ([x.com](https://x.com/a)), [docs](https://y.z/b)", reply_to="m1")
             assert r1.success and r1.message_id == "pho_msg_out" and r2.success
             await ad._session.close()
 
@@ -135,6 +135,7 @@ def test_stream_and_reply(tmp_path, monkeypatch):
             assert h1["Authorization"] == "Bearer pho_sk_x" and h1["Idempotency-Key"] == "reply:m1"
             assert b1 == {"spaceId": "pho_spc_me@example.com", "senderId": "pho_usr_agent", "parentMessageId": "m1",
                           "content": {"type": "text", "format": "plain", "text": "ok"}}
+            assert sent[1][1]["content"]["text"] == "Yes https://x.com/a, docs\nhttps://y.z/b"
             assert sent[1][0]["Idempotency-Key"].startswith("send:")
 
             # cursor + routes survive a restart; resubscribe resumes from the saved cursor
