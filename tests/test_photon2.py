@@ -491,6 +491,7 @@ def test_registration():
             seen.update(kwargs)
 
     mod.register(Ctx())
+    assert seen["display_tier"] == "low"
     assert seen["pii_safe"] and seen["allowlist_suppresses_pairing"] and seen["standalone_send"].media_via_adapter
     assert mod.Photon2Adapter.SUPPORTS_MESSAGE_EDITING is False
 
