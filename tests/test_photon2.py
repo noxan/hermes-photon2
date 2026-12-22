@@ -478,14 +478,6 @@ def test_send_retries_and_splits(tmp_path, monkeypatch):
                 assert not res.success and not res.retryable and res.raw_response == {"partial_overflow": True}
                 assert len(sent) == 2  # the head is never resent
 
-                script[:], sent[:] = [(202, "", None)] + [(503, "", None)] * 5, []
-                res = await ad.send("s", long)  # a later part gets more tries, all under one key
-                assert res.success and len({k for k, _ in sent[1:7]}) == 1
-
-                script[:], sent[:] = [(202, "", None)] + [(503, "", None)] * 9, []
-                res = await ad.send("s", long)
-                assert res.raw_response == {"partial_overflow": True} and len(sent) == 7
-
                 res = await attempt("  \n ")
                 assert not res.success and sent == []
 
@@ -1295,3 +1287,32 @@ def test_non_ascii_handle_matches_nobody():
     assert mod.screen_event(event(handle="RICK@example.com"), project_id=PROJECT, allowlist=allow)
     assert mod.screen_event(event(handle="ric\u212a@example.com"), project_id=PROJECT, allowlist=allow) is None
     assert mod.normalize_handle("ric\u212a@example.com") == ""
+
+
+def test_later_parts_get_more_attempts(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "SEND_RETRY_DELAY", 0)
+    script, sent = [], []
+
+    async def post(request):
+        sent.append(request.headers["Idempotency-Key"])
+        return web.json_response({"id": "m"}, status=script.pop(0) if script else 202)
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                script[:] = [202] + [503] * 5
+                res = await ad.send("s", "word " * 1500)  # two parts
+                assert res.success and len(sent) == 7 and len(set(sent[1:])) == 1  # one key throughout
+                sent.clear()
+                script[:] = [202] + [503] * 9
+                res = await ad.send("s", "word " * 1500)
+                assert res.raw_response == {"partial_overflow": True} and len(sent) == 7
+                sent.clear()
+                script[:] = [503] * 9
+                assert not (await ad.send("s", "x")).success and len(sent) == 3  # the first part as before
+
+    asyncio.run(run())
