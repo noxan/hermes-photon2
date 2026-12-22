@@ -1180,3 +1180,33 @@ def test_xml_text(fmt, text, words):
     hit = mod.screen_event(event(content=part), project_id=PROJECT, allowlist=ALLOW)
     assert (hit and hit[2]) == words
     assert mod._text_of({"content": part}) == (words or (" " if fmt == "xml" else ""))
+
+
+def test_lost_caption_is_reported(tmp_path, monkeypatch):
+    sent, script = [], [("send", 202, ""), ("send", 400, "NOPE")]
+    doc = tmp_path / "a.txt"
+    doc.write_text("x")
+
+    async def run():
+        app = web.Application()
+
+        async def upload(request):
+            sent.append("upload")
+            return web.json_response({"id": "pho_att_1"}, status=201)
+
+        async def send(request):
+            kind = (await request.json())["content"]["type"]
+            sent.append(kind)
+            return web.json_response({"id": "m1", "code": "NOPE"}, status=400 if kind == "text" else 202)
+        app.router.add_post(f"/v1/projects/{PROJECT}/attachments", upload)
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", send)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")))
+            ad._state.routes["s"] = {"space": "s", "agent": "a"}
+            async with mod.aiohttp.ClientSession() as ad._session:
+                res = await ad.send_document("s", str(doc), caption="look")
+        assert not res.success and not res.retryable and res.message_id == "m1"
+        assert "file was delivered" in res.error and res.raw_response["failure_notice_sent"]
+        assert sent == ["upload", "attachment", "text"]
+
+    asyncio.run(run())

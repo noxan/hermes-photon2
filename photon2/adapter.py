@@ -992,9 +992,14 @@ class Photon2Adapter(BasePlatformAdapter):
             return failed
         res = await _send_file(self._session, self._host, self._project_id, self._key, route, path,
                                reply_to=reply_to, **kw)
-        # iMessage has no captions: the text follows as its own message. The file is out either way.
+        # iMessage has no captions: the text follows as its own message.
         if res.success and caption and caption.strip():
-            await self.send(chat_id, caption)
+            text = await self.send(chat_id, caption)
+            if not text.success:  # final, and no host notice claiming the file failed: it must not go again
+                return SendResult(
+                    success=False, retryable=False, message_id=res.message_id,
+                    error=f"the file was delivered, but its text was not ({text.error}); do not send the file again",
+                    raw_response={"partial_overflow": True, "failure_notice_sent": True})
         return res
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
