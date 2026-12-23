@@ -90,6 +90,7 @@ ONE_EMOJI = re.compile("[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|\U0001f3
                        f"{_PICTOGRAPH}(?:\u200d{_PICTOGRAPH})*")
 PHOTON_MESSAGE_ID = re.compile(r"pho_msg_\w+", re.ASCII)  # what parentMessageId accepts
 TASK_PREFIX = re.compile(r"\s*/(?:task|t([0-9]{1,9}))(?!\S)", re.IGNORECASE)  # not "/tasks", a Hermes command
+TASK_PROMPT = re.compile(r"(?<![\w/.~-])/(?:approve|deny|always|cancel)(?![\w/-])")  # what Hermes' prompts ask for
 TASK_MESSAGES_MAX = 1000  # messages whose inline reply still finds its task
 SEND_ATTEMPTS = 3
 CHUNK_SEND_ATTEMPTS = 6  # for a later part of a split reply: the head is visible and cannot be resent
@@ -387,6 +388,9 @@ def _for_task(n: int, root: Optional[str], text: str, reply_to: Optional[str]) -
     """(text, reply_to) of a send for task n: numbered, and quoting its first message when Hermes names none."""
     if not n:
         return text, reply_to
+    # A prompt's bare "/approve" would act on the main chat. Added, never rewritten: the text shows what is approved.
+    if TASK_PROMPT.search(text):
+        text += f"\n\nThis is task {n}: start your answer with /t{n}, as in /t{n} /approve or /t{n} /deny."
     # The number stays visible even where the quote is lost.
     return (f"**Task {n}**\n{text}" if text.strip() else text,
             reply_to if PHOTON_MESSAGE_ID.fullmatch(_str(reply_to)) else root)
@@ -833,6 +837,7 @@ class Photon2Adapter(BasePlatformAdapter):
         busy = False  # an event is in the worker's hand
         acked_at = 0.0
         urgent: list = []  # (seq, is /stop, event) of queued /stop and /deny, which must not wait for a download
+        waiting: set = set()  # ids of queued messages, whose task is not recorded yet
         fetching = False
 
         def expedite():
@@ -912,11 +917,14 @@ class Photon2Adapter(BasePlatformAdapter):
             try:
                 queue.put_nowait((event, seq))
                 last_queued = seq
+                parent = _str(_obj(_obj(_obj(event).get("data")).get("object")).get("parentMessageId"))
+                unresolved = parent in waiting
+                waiting.add(_event_message_id(event))
             except asyncio.QueueFull:  # take nothing more (no gaps): drain, then reconnect and replay
                 overflow = True
                 return
             chat, word = self._urgent_command(event)
-            if chat:
+            if chat and not unresolved:  # else in its turn: now it could stop the wrong chat
                 urgent.append((seq, word == "/stop", event))
                 if fetching:
                     expedite()
@@ -933,6 +941,7 @@ class Photon2Adapter(BasePlatformAdapter):
             while not (gone.is_set() or (overflow and queue.empty())):  # after the stream ends, take nothing more
                 busy = False
                 event, seq = await queue.get()
+                waiting.discard(_event_message_id(event))
                 if gone.is_set():
                     return
                 if seq <= self._state.cursor:
@@ -1099,8 +1108,8 @@ class Photon2Adapter(BasePlatformAdapter):
         self._state.routes[normalize_handle(sender)] = route
         if chat == "" or not (text or attachments):  # a prefix that leads nowhere: ours to answer
             if not self._dedup.is_duplicate(msg_id):
-                self._answer(space, msg_id, "No such task. Start one with /task <text>." if chat == "" else
-                             "Usage: /task <text> starts a task, /t<n> <text> talks to it.")
+                self._answer(space, msg_id, "No such task. Start one with /task and what to do." if chat == "" else
+                             "Write /task and what to do, or for task 1 /t1 and your message.")
             return
         if chat is None:
             chat = self._state.new_task(space, msg_id)
@@ -1167,7 +1176,7 @@ class Photon2Adapter(BasePlatformAdapter):
             if expedited and stop:  # no mark: /stop is idempotent and must also stop what it overtook
                 self._dedup.discard(msg_id)
         if started:
-            self._answer(chat, msg_id, f"Started. To follow up: /t{number} <text>. To stop: /t{number} /stop")
+            self._answer(chat, msg_id, f"Started. To follow up: /t{number} and your message. To stop: /t{number} /stop")
 
     # -- outbound -----------------------------------------------------------
 

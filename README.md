@@ -31,7 +31,7 @@ One DM can run several independent tasks, each with its own Hermes session:
 | `/t1 only evenings` | follow-up to task 1 |
 | `/t1 /stop`, `/t1 /approve`, `/t2 /deny` | commands for that task only |
 
-A task's texts start with **Task n** and quote the message they answer, else the one that started it (voice messages can do neither). Messages without this syntax go to the normal conversation, whose `/stop`, `/approve` and `/deny` leave tasks alone. So answer a task's approval prompt or question with `/t<n> ...`.
+A task's texts start with **Task n** and quote the message they answer, else the one that started it (voice messages can do neither). Messages without this syntax go to the normal conversation, whose `/stop`, `/approve` and `/deny` leave tasks alone. So answer a task's question with `/t<n> ...`; its approval prompts end with a line saying so.
 
 ## Behaviour
 
