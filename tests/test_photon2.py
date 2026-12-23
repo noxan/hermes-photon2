@@ -1671,7 +1671,7 @@ def _quotes(sent):
     return {b["content"]["text"]: b.get("parentMessageId") for b in sent}
 
 
-ACK = "Started. To follow up: /t{n} <text>. To stop: /t{n} /stop"
+ACK = "Started. To follow up: /t{n} and your message. To stop: /t{n} /stop"
 
 
 def test_tasks_run_concurrently(tmp_path, monkeypatch):
@@ -1777,7 +1777,7 @@ def test_tasks_do_not_cross_dms(tmp_path, monkeypatch):
 
         got.clear()
         sent.clear()
-        no_task = "No such task. Start one with /task <text>."
+        no_task = "No such task. Start one with /task and what to do."
         await ad._handle(_msg("x3", "/t1 steal", parent="a", handle=EMAIL.lower()))
         await asyncio.gather(*ad._reply_tasks)
         await ad._handle(_msg("x3", "/t1 steal", parent="a", handle=EMAIL.lower()))  # answered once
@@ -1785,7 +1785,7 @@ def test_tasks_do_not_cross_dms(tmp_path, monkeypatch):
         await ad._handle(_msg("e", "/task  "))
         await ad._handle(_msg("e1", "/t1"))
         await asyncio.gather(*ad._reply_tasks)
-        usage = "Usage: /task <text> starts a task, /t<n> <text> talks to it."
+        usage = "Write /task and what to do, or for task 1 /t1 and your message."
         assert not got and sorted((b["spaceId"], b["parentMessageId"], b["content"]["text"]) for b in sent) == sorted([
             (OTHER, "pho_msg_x3", no_task), (SPACE, "pho_msg_z", no_task),
             (SPACE, "pho_msg_e", usage), (SPACE, "pho_msg_e1", usage)])
@@ -1966,3 +1966,33 @@ def test_messages_without_task_syntax_are_unchanged(tmp_path, monkeypatch):
         assert not ad._state.tasks and not ad._state.task_messages and not ad._reply_tasks
 
     _with_api(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("queued", ["/t1 more", "/task new"])
+def test_stop_waits_for_its_queued_parent(tmp_path, monkeypatch, queued):
+    async def scenario(ad, got, release, connect):
+        ad._state.tasks[SPACE] = ["pho_msg_a"]
+        ad._state.routes[SPACE] = {"space": SPACE, "agent": "a"}
+        handled, capture = [], ad.handle_message
+
+        async def handle(ev):
+            handled.append((ev.source.chat_id, ev.text))
+            await capture(ev)
+        ad.handle_message = handle
+        session, _ = await connect((1, _photo()), (2, _msg("q", queued)), (3, _msg("stop", "/stop", parent="q")))
+        assert got == []  # it would have stopped the main chat
+        release.set()
+        await asyncio.sleep(0.2)
+        assert handled[-1] == (T1 if queued.startswith("/t1") else T2, "/stop")
+        assert (SPACE, "/stop") not in handled
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_task_prompts_name_their_task():
+    prompt = "run: x /stop /deny\nReply `/approve` or /deny"
+    text, parent = mod._for_task(2, "pho_msg_b", prompt, None)
+    assert text.startswith(f"**Task 2**\n{prompt}\n\n") and "/t2 /approve" in text and parent == "pho_msg_b"  # shown as is
+    assert mod._for_task(2, None, "see /etc/deny", None)[0] == "**Task 2**\nsee /etc/deny"
+    assert mod._for_task(0, None, prompt, None) == (prompt, None)
