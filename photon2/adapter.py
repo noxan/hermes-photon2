@@ -3,6 +3,11 @@
 Env (profile-scoped): PHOTON2_PROJECT_ID, PHOTON2_API_KEY, PHOTON2_ALLOWED_USERS (E.164 and/or emails),
 PHOTON2_HOME_CHANNEL (+ _NAME), PHOTON2_RECIPIENT (optional agent handle), PHOTON2_API_HOST.
 Never logs keys, message text, handles or names.
+
+Parallel tasks in one DM: "/task <text>" starts one, "/t<n> <text>" (or an inline reply, if Photon names the
+parent) talks to it. Each is a chat of its own to Hermes, "<spaceId>~t<n>", so it has its own session, busy guard,
+approvals and /stop. Not a thread_id: a /stop in the idle DM falls through to every run with the same chat_id
+(Hermes' _chat_scoped_run_keys), so it would kill the tasks.
 """
 
 import asyncio
@@ -84,6 +89,8 @@ _PICTOGRAPH = ("(?:[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u21aa\u231a-\u23
 ONE_EMOJI = re.compile("[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f|"
                        f"{_PICTOGRAPH}(?:\u200d{_PICTOGRAPH})*")
 PHOTON_MESSAGE_ID = re.compile(r"pho_msg_\w+", re.ASCII)  # what parentMessageId accepts
+TASK_PREFIX = re.compile(r"\s*/(?:task|t([0-9]{1,9}))(?!\S)", re.IGNORECASE)  # not "/tasks", a Hermes command
+TASK_MESSAGES_MAX = 1000  # messages whose inline reply still finds its task
 SEND_ATTEMPTS = 3
 CHUNK_SEND_ATTEMPTS = 6  # for a later part of a split reply: the head is visible and cannot be resent
 SEND_RETRY_DELAY = 1
@@ -305,11 +312,16 @@ def _state_path() -> Path:
 
 
 class _State:
-    """Cursor + reply routes (handle/space -> space id + agent user id), one file per profile."""
+    """Cursor, reply routes (handle/space -> space id + agent user id) and tasks, one file per profile.
+
+    ``tasks``: space -> ids of the messages that started them (task n is at n - 1).
+    ``task_messages``: message id -> task chat id, oldest first.
+    """
 
     def __init__(self, path: Path, project_id: str):
         self.path, self.project_id = path, project_id
         self.cursor, self.routes = 0, {}
+        self.tasks, self.task_messages = {}, {}
         try:
             d = json.loads(path.read_text())
             if not isinstance(d, dict):
@@ -321,6 +333,11 @@ class _State:
                 self.cursor = cursor
                 self.routes = {k: v for k, v in routes.items()
                                if k and isinstance(v, dict) and _str(v.get("space")) and _str(v.get("agent"))}
+                # A bad entry drops the space's whole list: skipping one would renumber the rest.
+                self.tasks = {k: v for k, v in _obj(d.get("tasks")).items()
+                              if k and isinstance(v, list) and all(_str(x) for x in v)}
+                self.task_messages = {k: v for k, v in _obj(d.get("task_messages")).items() if k and "~t" in _str(v)}
+                self._trim()
         except FileNotFoundError:
             pass
         except (OSError, ValueError, RecursionError) as e:
@@ -328,14 +345,51 @@ class _State:
 
     def save(self) -> None:
         try:  # a full disk must not kill the worker or the ack callback; the in-memory cursor still advances
-            atomic_json_write(self.path, {"projectId": self.project_id, "cursor": self.cursor, "routes": self.routes},
+            atomic_json_write(self.path, {"projectId": self.project_id, "cursor": self.cursor, "routes": self.routes,
+                                          "tasks": self.tasks, "task_messages": self.task_messages},
                               indent=None, mode=0o600)
         except OSError as e:
             logger.warning("photon2 state save failed: %s", type(e).__name__)
 
     def route(self, target: str) -> Optional[dict]:
         handle = normalize_handle(target)
-        return (self.routes.get(target) if target else None) or (self.routes.get(handle) if handle else None)
+        return ((self.routes.get(target) if target else None) or (self.routes.get(handle) if handle else None)
+                or self.routes.get(self.task(target)[0]))
+
+    def task(self, chat: str) -> tuple:
+        """(space, n, root message id) of a task chat id, ("", 0, None) for anything else."""
+        space, _, n = chat.rpartition("~t")
+        roots = self.tasks.get(space, [])
+        if re.fullmatch(r"[0-9]{1,9}", n) and 0 < int(n) <= len(roots):
+            return space, int(n), roots[int(n) - 1]
+        return "", 0, None
+
+    def new_task(self, space: str, root: str) -> str:
+        """The chat id of the task ``root`` started, the same one when that message is replayed."""
+        roots = self.tasks.setdefault(space, [])
+        if root not in roots:
+            roots.append(root)
+        return f"{space}~t{roots.index(root) + 1}"
+
+    def record(self, chat: str, *message_ids) -> None:
+        ids = [i for i in message_ids if _str(i)]
+        if ids:
+            self.task_messages.update(dict.fromkeys(ids, chat))
+            self._trim()
+            self.save()
+
+    def _trim(self) -> None:
+        for old in list(self.task_messages)[:-TASK_MESSAGES_MAX]:
+            del self.task_messages[old]
+
+
+def _for_task(n: int, root: Optional[str], text: str, reply_to: Optional[str]) -> tuple:
+    """(text, reply_to) of a send for task n: numbered, and quoting its first message when Hermes names none."""
+    if not n:
+        return text, reply_to
+    # The number stays visible even where the quote is lost.
+    return (f"**Task {n}**\n{text}" if text.strip() else text,
+            reply_to if PHOTON_MESSAGE_ID.fullmatch(_str(reply_to)) else root)
 
 
 async def _problem_code(resp) -> tuple:
@@ -426,11 +480,14 @@ async def _post_message(session, host, project_id, key, route, content: dict, *,
     return res
 
 
-async def _send_text(session, host, project_id, key, route, text, *, reply_to=None) -> SendResult:
-    """Markdown from ``to_markdown``, split to the API's limit and sent in order."""
+async def _send_text(session, host, project_id, key, route, text, *, reply_to=None, ids=None) -> SendResult:
+    """Markdown from ``to_markdown``, split to the API's limit and sent in order.
+
+    ``ids`` collects what was sent, also when a later part fails.
+    """
     if not text.strip():
         return SendResult(success=False, error="empty message")
-    ids: list = []
+    ids = [] if ids is None else ids
 
     async def post(chunk, plain, parent, attempts):
         content = {"type": "text", "format": "plain" if plain else "markdown", "text": to_plain(chunk) if plain else chunk}
@@ -684,8 +741,9 @@ class Photon2Adapter(BasePlatformAdapter):
         self._typing: Dict[str, float] = {}  # chat -> when typing was last sent
         self._read_tasks: set = set()
         self._command_tasks: set = set()  # /stop and /deny handled past a download
-        self._overtaken: Dict[str, int] = {}  # space -> highest seq of such a command, kept across reconnects
+        self._overtaken: Dict[str, int] = {}  # chat -> highest seq of such a command, kept across reconnects
         self._stops: Dict[str, asyncio.Task] = {}  # message id -> its /stop still running past a download
+        self._reply_tasks: set = set()  # our own lines about tasks, sent beside the stream
         self._session = None
         self._task: Optional[asyncio.Task] = None
         self._fatal_task: Optional[asyncio.Task] = None
@@ -729,7 +787,7 @@ class Photon2Adapter(BasePlatformAdapter):
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
-        tasks = self._read_tasks | self._command_tasks
+        tasks = self._read_tasks | self._command_tasks | self._reply_tasks
         for task in tasks:
             task.cancel()
         if tasks:
@@ -774,16 +832,17 @@ class Photon2Adapter(BasePlatformAdapter):
         last_queued = self._state.cursor
         busy = False  # an event is in the worker's hand
         acked_at = 0.0
-        urgent: list = []  # (seq, space, is /stop, event) of queued /stop and /deny, which must not wait for a download
+        urgent: list = []  # (seq, is /stop, event) of queued /stop and /deny, which must not wait for a download
         fetching = False
 
         def expedite():
             while urgent:  # the worker meets them again later
-                seq, space, stop, event = urgent.pop(0)
+                seq, stop, event = urgent.pop(0)
                 if seq <= self._state.cursor:  # already handled in order
                     continue
-                # What it overtook must not approve or answer anything when its turn comes.
-                self._overtaken[space] = max(seq, self._overtaken.get(space, 0))
+                # What it overtook in its chat must not approve or answer anything when its turn comes.
+                chat = self._urgent_command(event)[0]  # as _handle resolves it now
+                self._overtaken[chat] = max(seq, self._overtaken.get(chat, 0))
                 msg_id = _event_message_id(event)
                 if msg_id in self._stops:  # redelivered while its first run is still going
                     continue
@@ -856,9 +915,9 @@ class Photon2Adapter(BasePlatformAdapter):
             except asyncio.QueueFull:  # take nothing more (no gaps): drain, then reconnect and replay
                 overflow = True
                 return
-            space, word = self._urgent_command(event)
-            if space:
-                urgent.append((seq, space, word == "/stop", event))
+            chat, word = self._urgent_command(event)
+            if chat:
+                urgent.append((seq, word == "/stop", event))
                 if fetching:
                     expedite()
 
@@ -939,8 +998,25 @@ class Photon2Adapter(BasePlatformAdapter):
             raise failed[0]
         return acked.is_set()
 
+    def _target(self, msg: dict, text: str) -> tuple:
+        """(chat, text without its task prefix) of a screened message; changes nothing.
+
+        chat is the space, a task's chat id, None for a task "/task" has yet to make, "" for one this DM lacks.
+        """
+        space = msg["space"]["id"]
+        prefix = None if msg["content"].get("type") == "reaction" else TASK_PREFIX.match(text)
+        if prefix:  # explicit, so it beats the parent
+            rest = text[prefix.end():].lstrip()
+            if prefix[1] is None:
+                return None, rest
+            chat = f"{space}~t{int(prefix[1])}"
+            return (chat if self._state.task(chat)[1] else ""), rest
+        # Photon does not promise a parent on inline replies: an exact match within this DM, never a guess.
+        chat = self._state.task_messages.get(_str(msg.get("parentMessageId")), "")
+        return (chat if self._state.task(chat)[0] == space else space), text
+
     def _urgent_command(self, event) -> tuple:
-        """(space, word) of an allowed sender's /stop or /deny (never /approve), else ("", "").
+        """(chat, word) of an allowed sender's /stop or /deny (never /approve), else ("", "").
 
         Same gate as everything else.
         """
@@ -951,15 +1027,29 @@ class Photon2Adapter(BasePlatformAdapter):
         if hit is None:
             return "", ""
         msg, _, text, attachments = hit
-        word = _first_word(text)
-        if attachments or msg["content"].get("type") == "reaction" or word not in ("/stop", "/deny"):
+        if attachments or msg["content"].get("type") == "reaction":
             return "", ""
-        return msg["space"]["id"], word
+        chat, text = self._target(msg, text)
+        word = _first_word(text)
+        if not chat or word not in ("/stop", "/deny"):
+            return "", ""
+        return chat, word
 
     def _command_done(self, task: asyncio.Task) -> None:
         self._command_tasks.discard(task)
         if not task.cancelled() and task.exception():
             logger.error("[%s] command handling failed: %s", self.name, type(task.exception()).__name__)
+
+    def _answer(self, chat: str, reply_to: str, line: str) -> None:
+        """A line of our own, in the background: it must not hold up the stream or fail a turn."""
+        task = asyncio.create_task(self.send(chat, line, reply_to=reply_to))
+        self._reply_tasks.add(task)
+        task.add_done_callback(self._reply_done)
+
+    def _reply_done(self, task: asyncio.Task) -> None:
+        self._reply_tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            logger.warning("[%s] task reply failed: %s", self.name, type(task.exception()).__name__)
 
     async def _handle(self, event: dict, on_fetching=None, seq: Optional[int] = None, *, expedited=False) -> None:
         data = _obj(_obj(event).get("data"))
@@ -978,10 +1068,11 @@ class Photon2Adapter(BasePlatformAdapter):
             return
         msg, sender, text, attachments = hit
         msg_id = msg["id"]
-        stop = not attachments and _first_word(text) == "/stop"
         if self._dedup.contains(msg_id):
             return
         space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
+        chat, text = self._target(msg, text)
+        stop = not attachments and _first_word(text) == "/stop"
         extra: Dict[str, Any] = {}
         if msg["content"]["type"] == "reaction":  # no read receipt for a tapback
             parent = msg["parentMessageId"]
@@ -1003,6 +1094,22 @@ class Photon2Adapter(BasePlatformAdapter):
                 self._key, params={"actorId": agent}))
             self._read_tasks.add(task)
             task.add_done_callback(self._read_tasks.discard)
+        route = {"space": space, "agent": agent}
+        self._state.routes[space] = route
+        self._state.routes[normalize_handle(sender)] = route
+        if chat == "" or not (text or attachments):  # a prefix that leads nowhere: ours to answer
+            if not self._dedup.is_duplicate(msg_id):
+                self._answer(space, msg_id, "No such task. Start one with /task <text>." if chat == "" else
+                             "Usage: /task <text> starts a task, /t<n> <text> talks to it.")
+            return
+        if chat is None:
+            chat = self._state.new_task(space, msg_id)
+        _, number, root = self._state.task(chat)
+        started = False
+        if number:
+            self._state.record(chat, msg_id)  # saved now, so a restart keeps the mapping
+            # Acknowledge once: not when anything, an earlier ack included, has been recorded since.
+            started = root == msg_id and list(self._state.task_messages.values()).count(chat) == 1
         # Before the dedup mark: a disconnect mid-download must leave the event replayable.
         budget, deadline = [MEDIA_MAX_BYTES], time.monotonic() + FETCH_DEADLINE
         if attachments and on_fetching:
@@ -1028,16 +1135,13 @@ class Photon2Adapter(BasePlatformAdapter):
         if notes and not media and not MORE_NOTE.sub("", text):
             extra["allow_gateway_control"] = False  # only our own words: they must not answer a prompt
         # Overtaken by a /stop or /deny: literal text only. An older /stop stays one, it cannot grant anything.
-        if seq is not None and seq < self._overtaken.get(space, 0) and not stop:
+        if seq is not None and seq < self._overtaken.get(chat, 0) and not stop:
             extra["allow_gateway_control"] = False
         text = "\n".join(x for x in (text, *notes) if x)
         # The host's convention is the first file's kind. Voice wins: under DOCUMENT it would never be transcribed.
         kinds = [kind for _, _, kind in media]
         message_type = MessageType.VOICE if MessageType.VOICE in kinds else (kinds or [MessageType.TEXT])[0]
-        route = {"space": space, "agent": agent}
-        self._state.routes[space] = route
-        self._state.routes[normalize_handle(sender)] = route
-        source = self.build_source(chat_id=space, chat_type="dm", user_id=sender,
+        source = self.build_source(chat_id=chat, chat_type="dm", user_id=sender,
                                    message_id=None if msg["content"]["type"] == "reaction" else msg_id)
         try:
             ts = datetime.fromisoformat(msg["createdAt"].replace("Z", "+00:00"))
@@ -1062,14 +1166,24 @@ class Photon2Adapter(BasePlatformAdapter):
         finally:
             if expedited and stop:  # no mark: /stop is idempotent and must also stop what it overtook
                 self._dedup.discard(msg_id)
+        if started:
+            self._answer(chat, msg_id, f"Started. To follow up: /t{number} <text>. To stop: /t{number} /stop")
 
     # -- outbound -----------------------------------------------------------
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict] = None) -> SendResult:
         route, failed = self._outbound(chat_id)
-        return failed or await _send_text(self._session, self._host, self._project_id, self._key, route,
-                                          self.format_message(content), reply_to=reply_to)
+        if failed:
+            return failed
+        _, number, root = self._state.task(chat_id)
+        text, reply_to = _for_task(number, root, self.format_message(content), reply_to)
+        ids: list = []
+        res = await _send_text(self._session, self._host, self._project_id, self._key, route, text,
+                               reply_to=reply_to, ids=ids)
+        if number:
+            self._state.record(chat_id, *ids)
+        return res
 
     def _outbound(self, chat_id: str) -> tuple:
         """(route, None), or (None, the failed SendResult)."""
@@ -1084,8 +1198,11 @@ class Photon2Adapter(BasePlatformAdapter):
         route, failed = self._outbound(chat_id)
         if failed:
             return failed
+        _, number, root = self._state.task(chat_id)
         res = await _send_file(self._session, self._host, self._project_id, self._key, route, path,
-                               reply_to=reply_to, **kw)
+                               reply_to=_for_task(number, root, "", reply_to)[1], **kw)
+        if number and res.success:
+            self._state.record(chat_id, res.message_id)
         # iMessage has no captions: the text follows as its own message.
         if res.success and caption and caption.strip():
             text = await self.send(chat_id, caption)
@@ -1145,7 +1262,11 @@ class Photon2Adapter(BasePlatformAdapter):
             await self._set_typing(chat_id, True)
 
     async def stop_typing(self, chat_id: str) -> None:
-        if self._typing.pop(chat_id, None) is not None:
+        if self._typing.pop(chat_id, None) is None:
+            return
+        space = self._state.task(chat_id)[0] or chat_id
+        # One bubble per space: it stays while another of its chats is at work.
+        if not any((self._state.task(other)[0] or other) == space for other in self._typing):
             await self._set_typing(chat_id, False)
 
     def format_message(self, content: str) -> str:
@@ -1169,7 +1290,8 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     project_id, key = _creds()
     if not (DEPS_AVAILABLE and project_id and key):
         return send_error("photon2 standalone send: not configured")
-    route = _State(_state_path(), project_id).route(chat_id)
+    state = _State(_state_path(), project_id)
+    route = state.route(chat_id)
     if route is None:
         return send_error("photon2 standalone send: no route, the recipient must text the line first")
     host = _host(getattr(pconfig, "extra", None))
@@ -1177,14 +1299,17 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         return send_error("photon2 standalone send: PHOTON2_API_HOST must be https (http only on loopback)")
     media = list(media_files or [])
     text, last, errors = bool(message.strip()), None, []
+    # Ids sent here are not recorded: the live adapter owns the state file.
+    _, number, root = state.task(chat_id)
+    body, quoted = _for_task(number, root, to_markdown(message), None)
     async with aiohttp.ClientSession() as session:
         if text or not media:
-            last = await _send_text(session, host, project_id, key, route, to_markdown(message))
+            last = await _send_text(session, host, project_id, key, route, body, reply_to=quoted)
             if not last.success:
                 return send_error(f"photon2 send failed: {last.error}")
         for path, is_voice in media:
             voice = not force_document and (is_voice or os.path.splitext(path)[1].lower() in AUDIO_EXTS)
-            res = await _send_file(session, host, project_id, key, route, path, voice=voice)
+            res = await _send_file(session, host, project_id, key, route, path, voice=voice, reply_to=quoted)
             if res.success:
                 last = res
             else:

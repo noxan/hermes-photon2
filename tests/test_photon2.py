@@ -1600,3 +1600,369 @@ def test_cancelled_literal_command_stays_replayable(tmp_path, monkeypatch):
         assert not ad._dedup.contains("lit")
 
     asyncio.run(run())
+
+
+# -- parallel tasks in one DM -------------------------------------------------
+
+SPACE, OTHER = "pho_spc_" + PHONE, "pho_spc_" + EMAIL.lower()
+T1, T2 = SPACE + "~t1", SPACE + "~t2"
+
+
+def _msg(msg_id, body, parent=None, handle=PHONE):
+    ev = event("pho_msg_" + msg_id, handle=handle, content={"type": "text", "text": body})
+    if parent:
+        ev["data"]["object"]["parentMessageId"] = parent if parent.startswith("pho_msg_") else "pho_msg_" + parent
+    return ev
+
+
+def _with_api(tmp_path, monkeypatch, scenario):
+    """``scenario(ad, sent)`` against a fake API; ``sent`` holds every message body but typing, ids pho_msg_out<n>."""
+    sent = []
+
+    async def post(request):
+        if request.content_type.startswith("multipart"):
+            return web.json_response({"id": "pho_att_up"}, status=201)
+        body = await request.json()
+        if body["content"]["type"] == "typing":
+            sent_typing.append(body["content"]["active"])
+            return web.json_response({}, status=202)
+        sent.append(body)
+        return web.json_response({"id": f"pho_msg_out{len(sent)}"}, status=202)
+
+    async def lookup(request):  # any message is one of ours, in the first DM
+        return web.json_response({"id": request.match_info["id"], "space": {"id": SPACE}, "sentBy": AGENT})
+
+    sent_typing = []
+
+    async def run():
+        app = web.Application()
+        app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
+        app.router.add_post(f"/v1/projects/{PROJECT}/attachments", post)
+        app.router.add_get(f"/v1/projects/{PROJECT}/messages/{{id}}", lookup)
+        async with TestServer(app) as server:
+            ad = _adapter(tmp_path, monkeypatch, PHOTON2_API_HOST=str(server.make_url("")),
+                          PHOTON2_ALLOWED_USERS=f"{PHONE},{EMAIL}")
+            ad.typing_sent = sent_typing
+            async with mod.aiohttp.ClientSession() as ad._session:
+                await scenario(ad, sent)
+                await asyncio.gather(*ad._reply_tasks, *ad._read_tasks)
+
+    asyncio.run(run())
+
+
+def _capture(ad):
+    got = []
+
+    async def capture(ev):
+        got.append(ev)
+    ad.handle_message = capture
+    return got
+
+
+async def _until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+def _quotes(sent):
+    return {b["content"]["text"]: b.get("parentMessageId") for b in sent}
+
+
+ACK = "Started. To follow up: /t{n} <text>. To stop: /t{n} /stop"
+
+
+def test_tasks_run_concurrently(tmp_path, monkeypatch):
+    async def scenario(ad, sent):
+        gates = {name: asyncio.Event() for name in ("dance", "michaela", "plain")}
+        running, cancelled = set(), []
+
+        async def handler(ev):  # the real BasePlatformAdapter.handle_message runs this
+            running.add(ev.text)
+            try:
+                await gates[ev.text].wait()
+            except asyncio.CancelledError:
+                cancelled.append(ev.text)
+                raise
+            running.discard(ev.text)
+            return "done " + ev.text
+
+        ad.set_message_handler(handler)
+        await ad._handle(_msg("dance", "/task dance"))
+        await ad._handle(_msg("michaela", "/Task michaela"))
+        await ad._handle(_msg("plain", "plain"))
+        await _until(lambda: running == {"dance", "michaela", "plain"})
+        assert len(ad._active_sessions) == 3 and not ad._pending_messages
+
+        gates["michaela"].set()
+        await _until(lambda: "**Task 2**\ndone michaela" in _quotes(sent))
+        assert running == {"dance", "plain"} and not cancelled
+        gates["dance"].set()
+        gates["plain"].set()
+        await _until(lambda: not ad._active_sessions)
+        await asyncio.gather(*ad._reply_tasks)
+        assert not cancelled
+        assert _quotes(sent) == {
+            "**Task 1**\n" + ACK.format(n=1): "pho_msg_dance", "**Task 2**\n" + ACK.format(n=2): "pho_msg_michaela",
+            "**Task 2**\ndone michaela": "pho_msg_michaela", "**Task 1**\ndone dance": "pho_msg_dance",
+            "done plain": "pho_msg_plain"}
+        await ad.cancel_background_tasks()
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_follow_ups_reach_their_task(tmp_path, monkeypatch):
+    png = tmp_path / "a.pdf"
+    png.write_bytes(b"%PDF")
+
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        await ad._handle(_msg("a", "/task alpha"))
+        await ad._handle(_msg("b", "/task beta"))
+        await _until(lambda: len(sent) == 2)
+        ack = f"pho_msg_out{1 + ['**Task 1**' in b['content']['text'] for b in sent].index(True)}"
+        result = await ad.send(T1, "result", reply_to="")  # nothing to quote from Hermes: the task's first message
+        assert sent[-1]["parentMessageId"] == "pho_msg_a" and sent[-1]["content"]["text"] == "**Task 1**\nresult"
+        got.clear()
+        for ev in (_msg("f1", "/t1 by number"), _msg("f2", "by root", parent="a"), _msg("f3", "by ack", parent=ack),
+                   _msg("f4", "by result", parent=result.message_id), _msg("f5", "by follow-up", parent="f2"),
+                   _msg("f6", "other", parent="b"), _msg("f7", "/t2 prefix wins", parent="a")):
+            await ad._handle(ev)
+        assert [(e.source.chat_id, e.text) for e in got] == [
+            (T1, "by number"), (T1, "by root"), (T1, "by ack"), (T1, "by result"), (T1, "by follow-up"),
+            (T2, "other"), (T2, "prefix wins")]
+
+        await ad.send(T1, "re", reply_to="pho_msg_f2")  # Hermes' anchor is kept
+        assert sent[-1]["parentMessageId"] == "pho_msg_f2"
+        await ad.send_document(T2, str(png), caption="the file")
+        assert [b.get("parentMessageId") for b in sent[-2:]] == ["pho_msg_b", "pho_msg_b"]
+        assert sent[-1]["content"]["text"] == "**Task 2**\nthe file"
+        assert ad._state.task_messages[f"pho_msg_out{len(sent) - 1}"] == T2  # the file itself
+        long = await ad.send(T1, "word " * 1500)
+        assert {ad._state.task_messages[i] for i in (long.message_id, *long.continuation_message_ids)} == {T1}
+
+        got.clear()
+        tap = _tap("pho_msg_tap", parent=result.message_id)
+        await ad._handle(tap)
+        assert [(e.source.chat_id, e.allow_gateway_control) for e in got] == [(T1, False)]
+
+        done = await mod._standalone_send(PlatformConfig(), T2, "from cron")
+        assert done["success"] and sent[-1]["parentMessageId"] == "pho_msg_b"
+        assert sent[-1]["content"]["text"] == "**Task 2**\nfrom cron" and sent[-1]["spaceId"] == SPACE
+        assert (await ad.send(SPACE + "~t3", "x")).error.startswith("no route")
+
+        await ad.send_typing(T1)
+        await ad.send_typing(SPACE)
+        await ad.stop_typing(T1)
+        assert ad.typing_sent == [True, True]  # the DM's bubble stays for the other chat
+        await ad.stop_typing(SPACE)
+        assert ad.typing_sent == [True, True, False]
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_tasks_do_not_cross_dms(tmp_path, monkeypatch):
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        await ad._handle(_msg("a", "/task alpha"))
+        await _until(lambda: len(sent) == 1)
+        got.clear()
+        await ad._handle(_msg("u", "unknown parent", parent="nothing"))
+        await ad._handle(_msg("x1", "root of another DM", parent="a", handle=EMAIL.lower()))
+        await ad._handle(_msg("x2", "its ack", parent="out1", handle=EMAIL.lower()))
+        assert [(e.source.chat_id, e.text) for e in got] == [
+            (SPACE, "unknown parent"), (OTHER, "root of another DM"), (OTHER, "its ack")]
+
+        got.clear()
+        sent.clear()
+        no_task = "No such task. Start one with /task <text>."
+        await ad._handle(_msg("x3", "/t1 steal", parent="a", handle=EMAIL.lower()))
+        await asyncio.gather(*ad._reply_tasks)
+        await ad._handle(_msg("x3", "/t1 steal", parent="a", handle=EMAIL.lower()))  # answered once
+        await ad._handle(_msg("z", "/t0 x"))
+        await ad._handle(_msg("e", "/task  "))
+        await ad._handle(_msg("e1", "/t1"))
+        await asyncio.gather(*ad._reply_tasks)
+        usage = "Usage: /task <text> starts a task, /t<n> <text> talks to it."
+        assert not got and sorted((b["spaceId"], b["parentMessageId"], b["content"]["text"]) for b in sent) == sorted([
+            (OTHER, "pho_msg_x3", no_task), (SPACE, "pho_msg_z", no_task),
+            (SPACE, "pho_msg_e", usage), (SPACE, "pho_msg_e1", usage)])
+
+        await ad._handle(_msg("c", "/task gamma", handle=EMAIL.lower()))
+        await ad._handle(_msg("x4", "/t1 mine", handle=EMAIL.lower()))
+        assert [(e.source.chat_id, e.text) for e in got] == [(OTHER + "~t1", "gamma"), (OTHER + "~t1", "mine")]
+
+        await asyncio.gather(*ad._reply_tasks)
+        before = (json.dumps([ad._state.tasks, ad._state.task_messages]), len(sent), len(got))
+        for body in ("/task x", "/t1 x", "/t9 x", "/task"):
+            await ad._handle(_msg("s" + body[-1], body, parent="a", handle="+15559999999"))
+        assert not ad._reply_tasks
+        assert before == (json.dumps([ad._state.tasks, ad._state.task_messages]), len(sent), len(got))
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_task_approvals_and_stop_are_isolated(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from approval import gate
+    from approval.gateway_wait import _ApprovalEntry
+    from gateway.config import GatewayConfig, Platform
+    from gateway.run import GatewayRunner
+
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        for ev in (_msg("a", "/task alpha"), _msg("b", "/task beta"), _msg("m", "main"),
+                   _msg("s1", "/t1 /stop"), _msg("y1", "/t1 /approve"), _msg("y2", "/t2 /approve"),
+                   _msg("y", "/approve"), _msg("s", "/stop")):
+            await ad._handle(ev)
+        ev = {e.message_id.removeprefix("pho_msg_"): e for e in got}
+        keys = {name: ad._event_session_key(ev[name]) for name in ("a", "b", "m")}
+        assert len(set(keys.values())) == 3 and ad._event_session_key(ev["s1"]) == keys["a"]
+
+        runner = object.__new__(GatewayRunner)
+        runner.config = GatewayConfig(platforms={Platform("photon2"): PlatformConfig(enabled=True)})
+        runner.adapters = {Platform("photon2"): MagicMock(send=AsyncMock())}
+        runner.hooks = SimpleNamespace(emit=AsyncMock(), loaded_hooks=False)
+        runner.session_store = MagicMock()
+        runner._is_user_authorized = lambda _source: True
+        runner._is_user_authorized_for_source = lambda source, **kw: True
+
+        pending = _ApprovalEntry({"command": "rm -rf /tmp/x"})
+        gate._gateway_queues.clear()
+        gate._gateway_queues[keys["a"]] = [pending]
+        try:
+            await runner._handle_approve_command(ev["y"])
+            await runner._handle_approve_command(ev["y2"])
+            assert not pending.event.is_set()
+            await runner._handle_approve_command(ev["y1"])
+            assert pending.event.is_set() and pending.result == "once"
+        finally:
+            gate._gateway_queues.clear()
+
+        interrupted = []
+
+        async def interrupt(session_key, source, **kw):
+            interrupted.append(session_key)
+
+        def entry(key):
+            return SimpleNamespace(session_key=key, session_id=key)
+        runner._interrupt_and_clear_session = interrupt
+        runner._running_agents = {keys["a"]: object(), keys["b"]: object()}
+        source = ev["s"].source
+        assert runner._chat_scoped_run_keys(source, runner._same_chat_runs(source, keys["m"])) == []
+        for name, expected in (("s", []), ("s1", [keys["a"]])):
+            interrupted.clear()
+            own = ad._event_session_key(ev[name])
+            runner.session_store = SimpleNamespace(
+                get_or_create_session=lambda s, own=own: entry(own), snapshot_stop_targets=lambda *a, **k: [],
+                _generate_session_key=lambda s, own=own: own)
+            await runner._handle_stop_command(ev[name])
+            assert interrupted == expected
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("stop,urgent,got_after", [
+    # what /stop, the chat it stops, and who keeps control once the download it overtook is done
+    (_msg("stop", "/t1 /stop"), True, {"t": False, "main": True, "other": True}),
+    (_msg("stop", "/stop", parent="a"), True, {"t": False, "main": True, "other": True}),
+    (_msg("stop", "/stop"), True, {"t": True, "main": False, "other": True}),
+    (_msg("stop", "/task /stop"), False, {"t": True, "main": True, "other": True}),
+])
+def test_stop_overtakes_only_its_own_chat(tmp_path, monkeypatch, stop, urgent, got_after):
+    async def scenario(ad, got, release, connect):
+        ad._state.tasks[SPACE] = ["pho_msg_a", "pho_msg_b"]
+        ad._state.record(T1, "pho_msg_a")
+        ad._state.routes[SPACE] = {"space": SPACE, "agent": "a"}
+        session, drop = await connect((1, _photo()), (2, _msg("t", "/t1 /approve")), (3, _msg("main", "/approve")),
+                                      (4, _msg("other", "/t2 /approve")), (5, stop))
+        assert got == ([("pho_msg_stop", True)] if urgent else [])
+        release.set()
+        await asyncio.sleep(0.2)
+        control = {i.removeprefix("pho_msg_"): c for i, c in got}
+        assert {k: control[k] for k in got_after} == got_after
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_replayed_task_is_not_duplicated(tmp_path, monkeypatch):
+    got, failing = [], [True]
+
+    async def handle(ev):
+        got.append((ev.message_id, ev.source.chat_id))
+        if failing and failing.pop():
+            raise RuntimeError("boom")
+
+    async def scenario(ad, sent):
+        ad.handle_message, ad._running, ad._sio_factory = handle, True, FakeSio
+        task, follow = _msg("a", "/task alpha"), _msg("f", "/t1 more")
+        for script in ([(1, task)], [(1, task), (1, task), (2, task), (3, follow)], [(1, task), (3, follow)]):
+            FakeSio.script = script  # a failed hand-off, its replay with repeats, a reconnect
+            await ad._stream_session()
+            await asyncio.gather(*ad._reply_tasks)
+        assert got == [("pho_msg_a", T1)] * 2 + [("pho_msg_f", T1)] and len(sent) == 1
+
+        again = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+        again.handle_message, again._running, again._session = handle, True, ad._session
+        got.clear()
+        FakeSio.script = [(1, task), (3, follow)]  # covered by the saved cursor
+        await again._stream_session()
+        assert not got
+        FakeSio.script = [(4, task), (5, _msg("f2", "plain reply", parent="a"))]  # Hermes does get it again
+        await again._stream_session()
+        await asyncio.gather(*again._reply_tasks)
+        assert got == [("pho_msg_a", T1), ("pho_msg_f2", T1)] and len(sent) == 1
+        assert again._state.tasks == {SPACE: ["pho_msg_a"]}
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_task_state_file(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    base = {"projectId": PROJECT, "cursor": 5, "routes": {SPACE: {"space": SPACE, "agent": "a"}}}
+
+    def load(**extra):
+        path.write_text(json.dumps({**base, **extra}))
+        state = mod._State(path, PROJECT)
+        assert (state.cursor, state.routes) == (5, base["routes"])  # never lost to bad task data
+        return state
+
+    for extra in ({}, {"tasks": None, "task_messages": []}, {"tasks": "x", "task_messages": 5},
+                  {"tasks": {SPACE: "x", "": ["a"]}}, {"tasks": {SPACE: ["a", 5]}}, {"tasks": {SPACE: [""]}},
+                  {"task_messages": {"a": 5, "b": SPACE, "": T1}}):
+        state = load(**extra)
+        assert (state.tasks, state.task_messages) == ({}, {})
+        assert state.route(T1) is None and state.route(SPACE)
+
+    state = load()
+    assert state.new_task(SPACE, "a") == T1 and state.new_task(SPACE, "b") == T2 and state.new_task(SPACE, "a") == T1
+    state.record(T1, "a", None, "")
+    state.record(T2, *(f"m{i}" for i in range(mod.TASK_MESSAGES_MAX)))
+    again = mod._State(path, PROJECT)
+    assert again.tasks == {SPACE: ["a", "b"]} and again.route(T2) == base["routes"][SPACE]
+    assert len(again.task_messages) == mod.TASK_MESSAGES_MAX and "a" not in again.task_messages  # oldest dropped
+    assert list(again.task_messages)[-1] == f"m{mod.TASK_MESSAGES_MAX - 1}"
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_messages_without_task_syntax_are_unchanged(tmp_path, monkeypatch):
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        bodies = ["hi", "/tasks", "/title x", "/t", "/tab", "/taskx a", "/t1x", "see /task x", "/stop", "/approve"]
+        for i, body in enumerate(bodies):
+            await ad._handle(_msg(str(i), body))
+        assert [(e.source.chat_id, e.text) for e in got] == [(SPACE, b) for b in bodies]
+        await ad.send(SPACE, "ok", reply_to="pho_msg_0")
+        await ad.send(SPACE, "alone")
+        route = {"spaceId": SPACE, "senderId": AGENT["id"]}
+        assert sent == [{**route, "parentMessageId": "pho_msg_0",
+                         "content": {"type": "text", "format": "markdown", "text": "ok"}},
+                        {**route, "content": {"type": "text", "format": "markdown", "text": "alone"}}]
+        assert not ad._state.tasks and not ad._state.task_messages and not ad._reply_tasks
+
+    _with_api(tmp_path, monkeypatch, scenario)
