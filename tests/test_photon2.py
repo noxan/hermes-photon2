@@ -10,6 +10,7 @@ import sys
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -130,7 +131,7 @@ def test_stream_and_reply(tmp_path, monkeypatch):
                 (5, event("m1", handle="me@example.com")),
                 (6, event("m2", handle="+15559999999")),  # stranger: must never reach the model
             ]
-            ad = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+            ad = mod.Photon2Adapter(_config(), sio_factory=FakeSio)
             got = []
 
             async def capture(ev):
@@ -160,7 +161,7 @@ def test_stream_and_reply(tmp_path, monkeypatch):
             # cursor + routes survive a restart; resubscribe resumes from the saved cursor
             assert mod._State(mod._state_path(), PROJECT).cursor == 6
             FakeSio.script, FakeSio.subscribed = [], []
-            ad2 = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+            ad2 = mod.Photon2Adapter(_config(), sio_factory=FakeSio)
             ad2.handle_message = capture
             await ad2._stream_session()
             assert FakeSio.subscribed[0][1]["startSeq"] == 6
@@ -190,7 +191,7 @@ def test_typing_and_read(tmp_path, monkeypatch):
         app.router.add_post(f"/v1/projects/{PROJECT}/messages", post)
         async with TestServer(app) as server:
             monkeypatch.setenv("PHOTON2_API_HOST", str(server.make_url("")))
-            ad = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+            ad = mod.Photon2Adapter(_config(), sio_factory=FakeSio)
             got = []
 
             async def capture(ev):
@@ -235,7 +236,7 @@ def test_voice(tmp_path, monkeypatch):
         app.router.add_get(f"/v1/projects/{PROJECT}/attachments/{{id}}/content", content)
         async with TestServer(app) as server:
             monkeypatch.setenv("PHOTON2_API_HOST", str(server.make_url("")))
-            ad = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+            ad = mod.Photon2Adapter(_config(), sio_factory=FakeSio)
             got = []
 
             async def capture(ev):
@@ -258,7 +259,12 @@ def _adapter(tmp_path, monkeypatch, **env):
            "PHOTON2_ALLOWED_USERS": PHONE, **env}
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    return mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+    return mod.Photon2Adapter(_config(), sio_factory=FakeSio)
+
+
+def _config(window=0):
+    """Merging off unless a test is about it: its quiet window would outlast FakeSio's streams."""
+    return PlatformConfig(enabled=True, extra={"merge_window": window})
 
 
 def test_malformed_and_failed_events(tmp_path, monkeypatch):
@@ -546,7 +552,7 @@ def test_unrouted_send_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("PHOTON2_PROJECT_ID", PROJECT)
     monkeypatch.setenv("PHOTON2_API_KEY", "pho_sk_x")
-    ad = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+    ad = mod.Photon2Adapter(_config(), sio_factory=FakeSio)
     res = asyncio.run(ad.send("+15551234567", "x"))
     assert not res.success
 
@@ -1676,7 +1682,7 @@ ACK = "Started. To follow up: /t{n} and your message. To stop: /t{n} /stop"
 
 def test_tasks_run_concurrently(tmp_path, monkeypatch):
     async def scenario(ad, sent):
-        gates = {name: asyncio.Event() for name in ("dance", "michaela", "plain")}
+        gates = {name: asyncio.Event() for name in ("boots", "sam", "plain")}
         running, cancelled = set(), []
 
         async def handler(ev):  # the real BasePlatformAdapter.handle_message runs this
@@ -1690,23 +1696,23 @@ def test_tasks_run_concurrently(tmp_path, monkeypatch):
             return "done " + ev.text
 
         ad.set_message_handler(handler)
-        await ad._handle(_msg("dance", "/task dance"))
-        await ad._handle(_msg("michaela", "/Task michaela"))
+        await ad._handle(_msg("boots", "/task boots"))
+        await ad._handle(_msg("sam", "/Task sam"))
         await ad._handle(_msg("plain", "plain"))
-        await _until(lambda: running == {"dance", "michaela", "plain"})
+        await _until(lambda: running == {"boots", "sam", "plain"})
         assert len(ad._active_sessions) == 3 and not ad._pending_messages
 
-        gates["michaela"].set()
-        await _until(lambda: "**Task 2**\ndone michaela" in _quotes(sent))
-        assert running == {"dance", "plain"} and not cancelled
-        gates["dance"].set()
+        gates["sam"].set()
+        await _until(lambda: "**Task 2**\ndone sam" in _quotes(sent))
+        assert running == {"boots", "plain"} and not cancelled
+        gates["boots"].set()
         gates["plain"].set()
         await _until(lambda: not ad._active_sessions)
         await asyncio.gather(*ad._reply_tasks)
         assert not cancelled
         assert _quotes(sent) == {
-            "**Task 1**\n" + ACK.format(n=1): "pho_msg_dance", "**Task 2**\n" + ACK.format(n=2): "pho_msg_michaela",
-            "**Task 2**\ndone michaela": "pho_msg_michaela", "**Task 1**\ndone dance": "pho_msg_dance",
+            "**Task 1**\n" + ACK.format(n=1): "pho_msg_boots", "**Task 2**\n" + ACK.format(n=2): "pho_msg_sam",
+            "**Task 2**\ndone sam": "pho_msg_sam", "**Task 1**\ndone boots": "pho_msg_boots",
             "done plain": "pho_msg_plain"}
         await ad.cancel_background_tasks()
 
@@ -1907,7 +1913,7 @@ def test_replayed_task_is_not_duplicated(tmp_path, monkeypatch):
             await asyncio.gather(*ad._reply_tasks)
         assert got == [("pho_msg_a", T1)] * 2 + [("pho_msg_f", T1)] and len(sent) == 1
 
-        again = mod.Photon2Adapter(PlatformConfig(enabled=True), sio_factory=FakeSio)
+        again = mod.Photon2Adapter(_config(), sio_factory=FakeSio)
         again.handle_message, again._running, again._session = handle, True, ad._session
         got.clear()
         FakeSio.script = [(1, task), (3, follow)]  # covered by the saved cursor
@@ -1996,3 +2002,583 @@ def test_task_prompts_name_their_task():
     assert text.startswith(f"**Task 2**\n{prompt}\n\n") and "/t2 /approve" in text and parent == "pho_msg_b"  # shown as is
     assert mod._for_task(2, None, "see /etc/deny", None)[0] == "**Task 2**\nsee /etc/deny"
     assert mod._for_task(0, None, prompt, None) == (prompt, None)
+
+
+# -- a model call places plain messages (auto_tasks) ---------------------------
+
+class FakeLlm:
+    """Scripted verdicts: a string, an exception to raise, or a coroutine function to await."""
+
+    def __init__(self, *verdicts):
+        self.verdicts, self.calls = list(verdicts), []
+
+    async def acomplete(self, messages, **kw):
+        self.calls.append((messages, kw))
+        verdict = self.verdicts.pop(0)
+        if callable(verdict):
+            verdict = await verdict()
+        if isinstance(verdict, BaseException):
+            raise verdict
+        return SimpleNamespace(text=verdict)
+
+
+def _auto(ad, *verdicts):
+    ad._llm = FakeLlm(*verdicts)
+    return ad._llm
+
+
+def _key(ad, chat=SPACE, user=PHONE):
+    return ad._source_session_key(ad.build_source(chat_id=chat, chat_type="dm", user_id=user))
+
+
+def _busy(ad, *chats):
+    ad._active_sessions.update({_key(ad, chat): asyncio.Event() for chat in chats})
+
+
+def _placed(got):
+    return [(e.source.chat_id, e.text, e.allow_gateway_control) for e in got]
+
+
+@pytest.fixture
+def _no_prompts():
+    from approval import clarify_gateway, gate, slash_confirm
+    stores = (gate._gateway_queues, clarify_gateway._entries, clarify_gateway._session_index, slash_confirm._pending)
+    for store in stores:
+        store.clear()
+    yield
+    for store in stores:
+        store.clear()
+
+
+def _wait_on(kind, key):
+    from approval import clarify_gateway, gate, slash_confirm
+    if kind == "approval":
+        gate._gateway_queues[key] = [object()]
+    elif kind == "clarify":
+        clarify_gateway.register("c1", key, "which?", ["a", "b"], authority={})
+    else:
+        slash_confirm.register(key, "s1", "reload", None, authority={})
+
+
+def test_auto_second_job_runs_beside_the_first(tmp_path, monkeypatch):
+    async def scenario(ad, sent):
+        llm = _auto(ad, "new")
+        gates = {name: asyncio.Event() for name in ("book a hotel", "reply to Sam")}
+        running, cancelled = set(), []
+
+        async def handler(ev):
+            running.add(ev.text)
+            try:
+                await gates[ev.text].wait()
+            except asyncio.CancelledError:
+                cancelled.append(ev.text)
+                raise
+            running.discard(ev.text)
+            return "done " + ev.text
+
+        ad.set_message_handler(handler)
+        await ad._handle(_msg("a", "book a hotel"))
+        await ad._handle(_msg("b", "reply to Sam"))
+        await _until(lambda: running == set(gates))
+        assert len(ad._active_sessions) == 2 and not ad._pending_messages and len(llm.calls) == 1
+        messages, kw = llm.calls[0]
+        assert messages[1]["content"] == ("[MAIN] (working on it now)\nOwner: book a hotel\n"
+                                          "Assistant: (no answer yet)\n\nNew message:\nreply to Sam")
+        assert kw == {"temperature": 0, "max_tokens": 200, "timeout": 8, "purpose": "route message"}
+        for gate_ in gates.values():
+            gate_.set()
+        await _until(lambda: not ad._active_sessions and len(sent) == 3)
+        assert not cancelled
+        ack = "**Task 1**\nStarted separately. To follow up: /t1 and your message. To stop: /t1 /stop"
+        assert _quotes(sent) == {ack: "pho_msg_b", "**Task 1**\ndone reply to Sam": "pho_msg_b",
+                                 "done book a hotel": "pho_msg_a"}
+        assert ad._recent[T1][:2] == ("reply to Sam", "done reply to Sam")  # the ack is not an answer
+        await ad.cancel_background_tasks()
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+async def _hang():
+    await asyncio.sleep(5)
+
+
+@pytest.mark.parametrize("verdict,busy,idle", [
+    ("MAIN", (SPACE, "more", True), None),
+    (" t1\n", (T1, "more", False), (T1, "more", False)),
+    ("UNSURE", (SPACE, "/queue more", True), None),
+    ("T1 I think", (SPACE, "/queue more", True), None),
+    ("T2", (SPACE, "/queue more", True), None),  # not offered
+    (_hang, (SPACE, "/queue more", True), None),
+    (RuntimeError("secret"), (SPACE, "/queue more", True), None),
+    ("NEW", (T2, "more", False), None),
+])
+def test_auto_verdicts(tmp_path, monkeypatch, _no_prompts, verdict, busy, idle):
+    monkeypatch.setattr(mod, "ROUTE_TIMEOUT", 0.05)
+
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        await ad._handle(_msg("t", "/task alpha"))
+        plain = _msg("today", "more", parent="nothing")
+        await ad._handle(plain)
+        today = got[-1]
+        for main_busy, expected in ((True, busy), (False, idle)):
+            got.clear()
+            ad._dedup.discard("pho_msg_today")
+            _auto(ad, verdict)
+            ad._note(T1, asked="alpha")
+            ad._active_sessions.clear()
+            if main_busy:
+                _busy(ad, SPACE)
+            await ad._handle(plain)
+            assert _placed(got) == [expected or (SPACE, "more", True)] and len(ad._llm.calls) == 1
+            if expected is None or expected == (SPACE, "more", True):
+                assert got[0] == today  # the very same event
+            ad._state.task_messages.pop("pho_msg_today", None)  # not a replay
+            ad._state.tasks[SPACE] = ["pho_msg_t"]
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_queue_word_starts_a_task_instead(tmp_path, monkeypatch):
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        _auto(ad, "UNSURE")
+        _busy(ad, SPACE)
+        await ad._handle(_msg("a", "Clear the shed tomorrow"))
+        assert _placed(got) == [(T1, "Clear the shed tomorrow", False)]
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_asks_only_about_plain_messages(tmp_path, monkeypatch, _no_prompts):
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        llm = _auto(ad)  # any call would fail on the empty script and be counted
+        await ad._handle(_msg("idle", "hello"))  # nothing to confuse it with
+        ad._state.tasks[SPACE] = ["pho_msg_root"]
+        ad._state.record(T1, "pho_msg_root")
+        await ad._handle(_msg("idle2", "hello"))  # a task, but long idle
+        ad._note(T1, asked="alpha")
+        _busy(ad, SPACE)
+        for i, body in enumerate(["/stop", "/approve", "/new", "/t1 x", "/task y", "  /t1 /stop", "restart gateway"]):
+            await ad._handle(_msg(f"c{i}", body))
+        await ad._handle(_msg("p", "about that", parent="root"))
+        await ad._handle(_photo("pho_msg_photo"))
+        await ad._handle(event("pho_msg_voice", content={"type": "voice", "attachmentId": "v"}))
+        await ad._handle(_tap("pho_msg_tap"))
+        await ad._handle(_msg("s", "steal", handle="+15559999999"))
+        for kind in ("approval", "clarify", "confirm"):
+            _wait_on(kind, _key(ad))
+            await ad._handle(_msg(kind, "yes"))
+            assert got[-1].source.chat_id == SPACE and got[-1].text == "yes" and got[-1].allow_gateway_control
+            from approval import clarify_gateway, gate, slash_confirm
+            for store in (gate._gateway_queues, clarify_gateway._entries, clarify_gateway._session_index,
+                          slash_confirm._pending):
+                store.clear()
+        assert llm.calls == [] and len(got) == 16
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_is_opt_in(tmp_path, monkeypatch, caplog):
+    _adapter(tmp_path, monkeypatch)
+    llm = FakeLlm()
+    on = PlatformConfig(enabled=True, extra={"auto_tasks": True})
+    assert mod.Photon2Adapter(PlatformConfig(enabled=True), llm=llm)._llm is None
+    assert mod.Photon2Adapter(PlatformConfig(enabled=True, extra={"auto_tasks": "yes"}), llm=llm)._llm is None
+    assert mod.Photon2Adapter(on, llm=llm)._llm is llm and not caplog.records
+    seen = {}
+
+    class Ctx:
+        def register_platform(self, **kwargs):
+            seen.update(kwargs)
+
+    mod.register(Ctx())  # a host without ctx.llm
+    caplog.clear()
+    assert seen["adapter_factory"](on)._llm is None
+    assert [r.getMessage() for r in caplog.records if "auto_tasks" in r.getMessage()] == [
+        "photon2: auto_tasks is off, this Hermes gives plugins no model access"]
+    Ctx.llm = llm
+    mod.register(Ctx())
+    assert seen["adapter_factory"](on)._llm is llm
+    assert seen["adapter_factory"](PlatformConfig(enabled=True))._llm is None
+
+
+def test_auto_never_guesses_into_a_pending_prompt(tmp_path, monkeypatch, _no_prompts):
+    async def scenario(ad, sent):
+        got = _capture(ad)
+        ad._state.tasks[SPACE] = ["pho_msg_a", "pho_msg_b"]
+        _busy(ad, SPACE, T1, T2)
+        _wait_on("approval", _key(ad, T1))
+        llm = _auto(ad, "T1")
+        await ad._handle(_msg("y", "yes"))
+        assert "[T1]" not in llm.calls[0][0][1]["content"] and "[T2]" in llm.calls[0][0][1]["content"]
+        assert _placed(got) == [(SPACE, "/queue yes", True)]
+
+        for kind in ("approval", "clarify", "confirm"):  # it starts waiting while the model thinks
+            async def late(kind=kind):
+                _wait_on(kind, _key(ad, T2))
+                return "T2"
+            got.clear()
+            _auto(ad, late)
+            await ad._handle(_msg("late" + kind, "yes"))
+            assert _placed(got) == [(SPACE, "/queue yes", True)]
+            from approval import clarify_gateway, gate, slash_confirm
+            for store in (gate._gateway_queues, clarify_gateway._entries, clarify_gateway._session_index,
+                          slash_confirm._pending):
+                store.clear()
+
+        async def main_asks():
+            _wait_on("approval", _key(ad))
+            return "NEW"
+        got.clear()
+        _auto(ad, main_asks)
+        await ad._handle(_msg("m", "yes"))
+        assert _placed(got) == [(SPACE, "yes", True)]  # as without auto_tasks
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("verdict", ["UNSURE", "NEW", "MAIN"])
+def test_auto_stop_overtakes_the_model_call(tmp_path, monkeypatch, verdict):
+    async def scenario(ad, got, release, connect):
+        texts = []
+
+        async def handle(ev):
+            texts.append((ev.source.chat_id, ev.text, ev.allow_gateway_control))
+        ad.handle_message = handle
+        ad._state.routes[SPACE] = {"space": SPACE, "agent": "a"}
+        _busy(ad, SPACE)
+
+        async def slow():
+            await release.wait()
+            return verdict
+        _auto(ad, slow)
+        session, _ = await connect((1, _msg("m", "also the prices")), (2, _msg("s", "/stop")))
+        assert texts == [(SPACE, "/stop", True)]
+        release.set()
+        await asyncio.sleep(0.2)
+        assert texts == [(SPACE, "/stop", True), (SPACE, "also the prices", False), (SPACE, "/stop", True)]
+        assert not ad._state.tasks
+        session.cancel()
+
+    _behind_download(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_replay_makes_one_task(tmp_path, monkeypatch):
+    async def scenario(ad, sent):
+        got, failing = [], [True]
+
+        async def handle(ev):
+            got.append((ev.source.chat_id, ev.allow_gateway_control))
+            if failing and failing.pop():
+                raise RuntimeError("boom")
+        ad.handle_message = handle
+        _auto(ad, "NEW")
+        _busy(ad, SPACE)
+        msg = _msg("a", "something else")
+        with pytest.raises(RuntimeError):
+            await ad._handle(msg)
+        await ad._handle(msg)  # main still busy: no second call, no second task
+        await asyncio.gather(*ad._reply_tasks)
+        assert got == [(T1, False)] * 2 and len(ad._llm.calls) == 1 and ad._state.tasks == {SPACE: ["pho_msg_a"]}
+        assert [b["content"]["text"].split(".")[0] for b in sent] == ["**Task 1**\nStarted separately"]
+
+        again = mod.Photon2Adapter(_config(), sio_factory=FakeSio)
+        again.handle_message, again._session = handle, ad._session
+        llm = _auto(again)
+        _busy(again, SPACE)
+        got.clear()
+        await again._handle(msg)
+        assert got == [(T1, False)] and not llm.calls and len(sent) == 1
+        assert again._state.tasks == {SPACE: ["pho_msg_a"]}
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_prompt_is_cut_per_dm_and_never_logged(tmp_path, monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+
+    async def scenario(ad, sent):
+        _capture(ad)
+        llm = _auto(ad, "zebra-verdict", RuntimeError("zebra-error"))
+        _busy(ad, SPACE)
+        ad._state.tasks[OTHER] = ["pho_msg_o"]
+        ad._note(OTHER, asked="walrus-other")
+        ad._note(OTHER + "~t1", asked="walrus-task")
+        _busy(ad, OTHER, OTHER + "~t1")
+        ad._note(SPACE, asked="x" * 500 + "cut-ask")
+        ad._state.routes[SPACE] = {"space": SPACE, "agent": "a"}
+        assert (await ad.send(SPACE, "y" * 500 + "cut-answer")).success
+        for i in (1, 2):
+            await ad._handle(_msg(f"z{i}", "zebra-message"))
+        first = llm.calls[0][0][1]["content"]
+        assert first == ("[MAIN] (working on it now)\nOwner: " + "x" * 500 + "\nAssistant: " + "y" * 500
+                         + "\n\nNew message:\nzebra-message")
+        assert not any("walrus" in m[1]["content"] for m, _ in llm.calls)
+        assert "RuntimeError" in caplog.text
+        for secret in ("zebra", "walrus", "x" * 20, "y" * 20):
+            assert secret not in caplog.text
+        ad._state.save()
+        assert "zebra" not in mod._state_path().read_text()
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_offers_the_newest_tasks(tmp_path, monkeypatch):
+    async def scenario(ad, sent):
+        _capture(ad)
+        llm = _auto(ad, "T9", "MAIN")
+        ad._state.tasks[SPACE] = [f"pho_msg_r{n}" for n in range(1, 8)]
+        for n in range(1, 8):
+            ad._note(f"{SPACE}~t{n}", asked=f"job {n}")
+            ad._recent[f"{SPACE}~t{n}"] = (f"job {n}", "", time.monotonic() - 100 + n)
+        ad._recent[SPACE + "~t7"] = ("job 7", "", time.monotonic() - mod.ROUTE_RECENT - 1)
+        await ad._handle(_msg("a", "and?"))
+        assert re.findall(r"\[(\w+)\]", llm.calls[0][0][1]["content"]) == ["MAIN", "T6", "T5", "T4", "T3", "T2"]
+
+    _with_api(tmp_path, monkeypatch, scenario)
+
+
+# -- one iMessage, several events (merge_window) -------------------------------
+
+def _file(msg_id, parent=None, handle=PHONE):
+    ev = event("pho_msg_" + msg_id, handle=handle, content={"type": "attachment", "attachmentId": "att_" + msg_id})
+    if parent:
+        ev["data"]["object"]["parentMessageId"] = "pho_msg_" + parent
+    return ev
+
+
+def _merging(tmp_path, monkeypatch, scenario, window=0.3):
+    """``scenario(ad, got, deliver, drop)`` over a live stream; ``deliver`` numbers events from 1, ``drop`` ends it."""
+    async def fetch(session, host, project, key, attachment_id, *args):
+        return f"/cache/{attachment_id}.pdf", "application/pdf"
+    monkeypatch.setattr(mod, "_fetch", fetch)
+
+    class Stream(FakeSio):
+        async def emit(self, name, data, callback=None):
+            callback({"ok": True, "apiVersion": data["apiVersion"]})
+            live.append(self)
+
+    live: list = []
+
+    async def run(ad, sent):
+        got = _capture(ad)
+        ad._merge_window, ad._running, ad._sio_factory = window, True, Stream
+        tasks: list = []
+
+        async def connect():
+            before = len(live)
+            tasks.append(asyncio.create_task(ad._stream_session()))
+            await _until(lambda: len(live) > before)
+
+        def deliver(*events, start=1):
+            for seq, ev in enumerate(events, start):
+                live[-1].h["delivery"](ev, {"seq": seq})
+
+        async def drop():
+            live[-1].h["disconnect"]()
+            await asyncio.wait_for(tasks[-1], 5)
+
+        await connect()
+        await scenario(ad, got, deliver, SimpleNamespace(drop=drop, connect=connect))
+        if not tasks[-1].done():
+            await drop()
+
+    _with_api(tmp_path, monkeypatch, run)
+
+
+def _parts(e):
+    return (e.message_id.removeprefix("pho_msg_"), e.source.chat_id, e.text,
+            [Path(u).stem.removeprefix("att_") for u in e.media_urls])
+
+
+@pytest.mark.parametrize("order", [("text", "f1", "f2"), ("f1", "text", "f2"), ("f1", "f2", "text")])
+def test_merge_sent_together(tmp_path, monkeypatch, order):
+    async def scenario(ad, got, deliver, stream):
+        read = []
+        ad._mark_read = lambda space, agent: read.append(space)
+        for seq, name in enumerate(order, 1):  # each gap is shorter than the window, all of them together are not
+            deliver(_msg(name, "two files") if name == "text" else _file(name), start=seq)
+            await asyncio.sleep(0.2)
+        assert not got and ad._state.cursor == 0 and len(read) == 3
+        await _until(lambda: got)
+        await asyncio.sleep(0.1)
+        assert [_parts(e) for e in got] == [("text", SPACE, "two files", ["f1", "f2"])]
+        assert got[0].message_type == mod.MessageType.DOCUMENT and ad._state.cursor == 3
+        assert all(ad._dedup.contains("pho_msg_" + name) for name in order)
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_merge_files_without_text(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        deliver(_file("f1"), _file("f2"))
+        await _until(lambda: got)
+        assert [_parts(e) for e in got] == [("f1", SPACE, "", ["f1", "f2"])]
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_merge_limits_the_whole(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        deliver(_msg("t", "many"), *(_file(f"f{n}") for n in range(mod.MAX_ATTACHMENTS + 2)))
+        await _until(lambda: got)
+        assert len(got) == 1 and len(got[0].media_urls) == mod.MAX_ATTACHMENTS
+        assert got[0].text == "many\n[2 more attachments were not downloaded.]" and got[0].allow_gateway_control
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("events", [
+    [_msg("a", "one"), _msg("b", "two")],
+    [_msg("a", "one"), _msg("b", "/new")],
+    [_msg("a", "one"), _msg("b", "restart gateway")],
+    [_msg("a", "one"), _tap("pho_msg_b")],
+    [_msg("a", "one"), _file("b", handle=EMAIL.lower())],
+    [_file("a"), _msg("b", "/task x")],
+])
+def test_merge_ends_at_anything_else(tmp_path, monkeypatch, events):
+    async def scenario(ad, got, deliver, stream):
+        deliver(*events, _file("last", handle="+15559999999"))
+        await _until(lambda: len(got) >= 1)  # at once, not after the 5 s window
+        assert got[0].message_id == "pho_msg_a" and len(got[0].media_urls) == (events[0] == _file("a"))
+
+    started = time.monotonic()
+    _merging(tmp_path, monkeypatch, scenario, window=5)
+    assert time.monotonic() - started < 12  # the last one's hold ends with the stream, not before
+
+
+@pytest.mark.parametrize("first", [
+    _msg("a", "/new"), _msg("a", "/stop"), _msg("a", "restart gateway"), _tap("pho_msg_a"),
+])
+def test_merge_never_delays_commands(tmp_path, monkeypatch, first):
+    async def scenario(ad, got, deliver, stream):
+        deliver(first, _file("b"))
+        await _until(lambda: got)
+        assert len(got) == 1 and not got[0].media_urls
+
+    _merging(tmp_path, monkeypatch, scenario, window=2)
+
+
+@pytest.mark.parametrize("kind", ["approval", "clarify", "confirm"])
+def test_merge_never_delays_an_answer(tmp_path, monkeypatch, _no_prompts, kind):
+    async def scenario(ad, got, deliver, stream):
+        _wait_on(kind, _key(ad))
+        deliver(_msg("a", "yes"), _file("b"))
+        await _until(lambda: got)
+        assert _parts(got[0]) == ("a", SPACE, "yes", []) and got[0].allow_gateway_control
+
+    _merging(tmp_path, monkeypatch, scenario, window=2)
+
+
+def test_merge_off(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        deliver(_msg("t", "two files"), _file("f1"), _file("f2"))
+        await _until(lambda: len(got) == 3)
+        assert [e.text for e in got] == ["two files", "", ""]
+
+    _merging(tmp_path, monkeypatch, scenario, window=0)
+    for given, window in ((None, 1.5), (0, 0), (-1, 0), (2, 2), (60, 5), ("x", 1.5), (float("nan"), 0)):
+        extra = {} if given is None else {"merge_window": given}
+        assert mod.Photon2Adapter(PlatformConfig(enabled=True, extra=extra))._merge_window == window
+
+
+def test_merge_stop_during_the_hold(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        deliver(_msg("t", "two files"), _file("f1"))
+        await asyncio.sleep(0.1)
+        assert not got
+        deliver(_msg("s", "/stop"), start=3)
+        await _until(lambda: len(got) == 3)
+        assert [(e.message_id[8:], len(e.media_urls), e.allow_gateway_control) for e in got] == [
+            ("s", 0, True), ("t", 1, False), ("s", 0, True)]
+
+    _merging(tmp_path, monkeypatch, scenario, window=2)
+
+
+def test_merge_replays_after_a_drop_or_a_failure(tmp_path, monkeypatch):
+    events = _msg("t", "/task two files"), _file("f1"), _file("f2")
+
+    async def scenario(ad, got, deliver, stream):
+        deliver(*events[:2])
+        await asyncio.sleep(0.1)
+        await stream.drop()
+        assert not got and ad._state.cursor == 0 and not ad._dedup.contains("pho_msg_t")
+        capture, failing = ad.handle_message, [True]
+
+        async def handle(ev):
+            if failing and failing.pop():
+                raise RuntimeError("boom")
+            await capture(ev)
+        ad.handle_message = handle
+        await stream.connect()
+        deliver(*events)
+        await _until(lambda: not failing)
+        await asyncio.sleep(0.1)
+        assert not got and ad._state.cursor == 0 and not any(ad._dedup.contains("pho_msg_" + i) for i in ("t", "f1", "f2"))
+        await stream.drop()  # the worker stopped: a reconnect replays
+        await stream.connect()
+        deliver(*events)
+        await _until(lambda: got)
+        await asyncio.sleep(0.4)
+        await asyncio.gather(*ad._reply_tasks)
+        assert [_parts(e) for e in got] == [("t", T1, "two files", ["f1", "f2"])] and ad._state.cursor == 3
+        assert ad._state.tasks == {SPACE: ["pho_msg_t"]}
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("head", ["/task two files", "/t1 two files"])
+def test_merge_into_a_task(tmp_path, monkeypatch, head):
+    async def scenario(ad, got, deliver, stream):
+        sent_to = []
+        ad._answer = lambda chat, reply_to, line: sent_to.append((chat, reply_to, line.split(".")[0]))
+        if head.startswith("/t1"):
+            ad._state.tasks[SPACE] = ["pho_msg_root"]
+        deliver(_msg("t", head), _file("f1"), _file("f2", parent="t"), _msg("other", "main text"))
+        await _until(lambda: len(got) == 2)
+        assert [_parts(e) for e in got] == [("t", T1, "two files", ["f1", "f2"]), ("other", SPACE, "main text", [])]
+        assert {i[8:] for i, c in ad._state.task_messages.items() if c == T1} == {"t", "f1", "f2"}
+        assert sent_to == ([(T1, "pho_msg_t", "Started")] if head.startswith("/task") else [])
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_merge_keeps_other_chats_apart(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        ad._state.tasks[SPACE] = ["pho_msg_root"]
+        ad._state.record(T1, "pho_msg_root")
+        deliver(_msg("t", "main text"), _file("f1", parent="root"))
+        await _until(lambda: len(got) == 2)
+        assert [_parts(e) for e in got] == [("t", SPACE, "main text", []), ("f1", T1, "", ["f1"])]
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_merge_is_classified_once(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        llm = _auto(ad, "UNSURE")
+        _busy(ad, SPACE)
+        deliver(_file("f1"), _msg("t", "and these"), _file("f2"))
+        await _until(lambda: got)
+        assert [_parts(e) for e in got] == [("t", SPACE, "/queue and these", ["f1", "f2"])]
+        assert len(llm.calls) == 1 and llm.calls[0][0][1]["content"].endswith("New message:\nand these")
+        deliver(_file("f3"), start=4)
+        await _until(lambda: len(got) == 2)
+        assert len(llm.calls) == 1  # nothing to read without text
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_remembers_what_an_open_job_is_about(tmp_path, monkeypatch):
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._llm = object()
+    ad._note(SPACE, asked="Research hiking boots")
+    ad._note(SPACE, asked="only waterproof " + "x" * 600)
+    asked, answer, _ = ad._recent[SPACE]
+    assert asked.startswith("Research hiking boots\nonly waterproof") and not answer and len(asked) <= mod.ROUTE_TEXT_MAX
+    ad._note(SPACE, answer="Found 3")
+    assert ad._recent[SPACE][:2] == (asked, "Found 3")
+    ad._note(SPACE, asked="What's the weather?")
+    assert ad._recent[SPACE][:2] == ("What's the weather?", "")

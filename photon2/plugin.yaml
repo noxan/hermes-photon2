@@ -1,7 +1,7 @@
 name: photon2
 label: iMessage via Photon 2.0
 kind: platform
-version: 0.6.0
+version: 0.7.0
 description: >
   Photon 2.0 (api.photon.codes) iMessage gateway adapter: text, voice messages and attachments, both ways, markdown replies, tapbacks both ways, parallel tasks in one DM. Inbound over the project's
   Socket.IO event stream (no webhook, no public URL), outbound through the REST upload and sendMessage APIs.
