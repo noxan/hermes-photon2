@@ -33,6 +33,10 @@ One DM can run several independent tasks, each with its own Hermes session:
 
 A task's texts start with **Task n** and quote the message they answer, else the one that started it (voice messages can do neither). Messages without this syntax go to the normal conversation, whose `/stop`, `/approve` and `/deny` leave tasks alone. So answer a task's question with `/t<n> ...`; its approval prompts end with a line saying so.
 
+### Automatic (`auto_tasks`)
+
+Opt in with `platforms.photon2.extra.auto_tasks: true`. A short model call (at most 8 s) then places a plain text message: into the main chat, into a task, or into a new task. When unsure while the main chat is busy, the message is queued behind the running one. The model gets the message, and the last text of each side (500 characters) of the open chats of this DM; they are kept in memory only. A guess never answers an approval or question, and nothing is guessed while the main chat waits for one. `/task` and `/t<n>` stay the certain way.
+
 ## Behaviour
 
 - Tasks: `/task` and `/t<n>` (any case) count only as the first word of a text message; `/tasks` and the like stay Hermes commands. A number this DM does not have, or a prefix with nothing after it, is answered by the plugin and never reaches Hermes. An inline reply to a task's message also reaches that task, but only if Photon sends `parentMessageId` for it, which its schema leaves optional (unverified live). Voice messages and tapbacks carry no prefix: they reach a task only as an inline reply or tapback on its message. The last 1000 task messages are remembered (in the state file, across restarts). Messages sent outside the running gateway (standalone cron delivery) are not, so answer those with `/t<n>`.
