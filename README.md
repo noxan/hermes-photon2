@@ -20,10 +20,24 @@ Pure Python, no sidecar. Coexists with the bundled Photon 1.0 `photon` plugin (o
 
 3. Enable the plugin: `plugins: {enabled: [photon2]}` in `config.yaml` (user plugins are opt-in).
 
+## Parallel tasks
+
+One DM can run several independent tasks, each with its own Hermes session:
+
+| You send | |
+| --- | --- |
+| `/task research dance classes in Augsburg` | starts task 1 and keeps running; the bot confirms with the number |
+| `/task draft a reply to Michaela` | task 2, alongside it |
+| `/t1 only evenings` | follow-up to task 1 |
+| `/t1 /stop`, `/t1 /approve`, `/t2 /deny` | commands for that task only |
+
+A task's texts start with **Task n** and quote the message they answer, else the one that started it (voice messages can do neither). Messages without this syntax go to the normal conversation, whose `/stop`, `/approve` and `/deny` leave tasks alone. So answer a task's question with `/t<n> ...`; its approval prompts end with a line saying so.
+
 ## Behaviour
 
+- Tasks: `/task` and `/t<n>` (any case) count only as the first word of a text message; `/tasks` and the like stay Hermes commands. A number this DM does not have, or a prefix with nothing after it, is answered by the plugin and never reaches Hermes. An inline reply to a task's message also reaches that task, but only if Photon sends `parentMessageId` for it, which its schema leaves optional (unverified live). Voice messages and tapbacks carry no prefix: they reach a task only as an inline reply or tapback on its message. The last 1000 task messages are remembered (in the state file, across restarts). Messages sent outside the running gateway (standalone cron delivery) are not, so answer those with `/t<n>`.
 - Static gate before anything reaches the model: project, `imessage`, `sentBy.kind=human`, `receivedBy.kind=agent`, direct space, sender in allowlist, text, voice, attachment, group or tapback content only. Everything else is skipped (cursor still advances).
-- Subscribes with `{startSeq: <saved cursor>, apiVersion: "2026-07-01"}` on every connect, verifies the ack's apiVersion, saves the cursor after each handled event (`$HERMES_HOME/photon2-state.json`, 0600, with reply routes).
+- Subscribes with `{startSeq: <saved cursor>, apiVersion: "2026-07-01"}` on every connect, verifies the ack's apiVersion, saves the cursor after each handled event (`$HERMES_HOME/photon2-state.json`, 0600, with reply routes and tasks).
 - Sends: one random idempotency key per message, reused when timeouts, 408, 429 and 5xx are retried (3 attempts). Long replies are split at 4000 characters; a part after the first gets 6 attempts.
 - Replies are sent as `markdown`, links rewritten to bare URLs, non-http link targets (`mention:`, `mailto:`) dropped. A chunk whose URL contains `_ * ~`, or that the API rejects with 422, goes as plain text instead.
 - Voice messages are downloaded into Hermes' audio cache and transcribed by its `stt` provider. Local Whisper needs the `stt-whisper` extra (on NixOS: `extraDependencyGroups`) and defaults to English: set `stt.language: ""` to auto-detect.
