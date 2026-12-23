@@ -1682,7 +1682,7 @@ ACK = "Started. To follow up: /t{n} and your message. To stop: /t{n} /stop"
 
 def test_tasks_run_concurrently(tmp_path, monkeypatch):
     async def scenario(ad, sent):
-        gates = {name: asyncio.Event() for name in ("dance", "michaela", "plain")}
+        gates = {name: asyncio.Event() for name in ("boots", "sam", "plain")}
         running, cancelled = set(), []
 
         async def handler(ev):  # the real BasePlatformAdapter.handle_message runs this
@@ -1696,23 +1696,23 @@ def test_tasks_run_concurrently(tmp_path, monkeypatch):
             return "done " + ev.text
 
         ad.set_message_handler(handler)
-        await ad._handle(_msg("dance", "/task dance"))
-        await ad._handle(_msg("michaela", "/Task michaela"))
+        await ad._handle(_msg("boots", "/task boots"))
+        await ad._handle(_msg("sam", "/Task sam"))
         await ad._handle(_msg("plain", "plain"))
-        await _until(lambda: running == {"dance", "michaela", "plain"})
+        await _until(lambda: running == {"boots", "sam", "plain"})
         assert len(ad._active_sessions) == 3 and not ad._pending_messages
 
-        gates["michaela"].set()
-        await _until(lambda: "**Task 2**\ndone michaela" in _quotes(sent))
-        assert running == {"dance", "plain"} and not cancelled
-        gates["dance"].set()
+        gates["sam"].set()
+        await _until(lambda: "**Task 2**\ndone sam" in _quotes(sent))
+        assert running == {"boots", "plain"} and not cancelled
+        gates["boots"].set()
         gates["plain"].set()
         await _until(lambda: not ad._active_sessions)
         await asyncio.gather(*ad._reply_tasks)
         assert not cancelled
         assert _quotes(sent) == {
-            "**Task 1**\n" + ACK.format(n=1): "pho_msg_dance", "**Task 2**\n" + ACK.format(n=2): "pho_msg_michaela",
-            "**Task 2**\ndone michaela": "pho_msg_michaela", "**Task 1**\ndone dance": "pho_msg_dance",
+            "**Task 1**\n" + ACK.format(n=1): "pho_msg_boots", "**Task 2**\n" + ACK.format(n=2): "pho_msg_sam",
+            "**Task 2**\ndone sam": "pho_msg_sam", "**Task 1**\ndone boots": "pho_msg_boots",
             "done plain": "pho_msg_plain"}
         await ad.cancel_background_tasks()
 
@@ -2063,7 +2063,7 @@ def _wait_on(kind, key):
 def test_auto_second_job_runs_beside_the_first(tmp_path, monkeypatch):
     async def scenario(ad, sent):
         llm = _auto(ad, "new")
-        gates = {name: asyncio.Event() for name in ("book dance classes", "reply to Michaela")}
+        gates = {name: asyncio.Event() for name in ("book a hotel", "reply to Sam")}
         running, cancelled = set(), []
 
         async def handler(ev):
@@ -2077,22 +2077,22 @@ def test_auto_second_job_runs_beside_the_first(tmp_path, monkeypatch):
             return "done " + ev.text
 
         ad.set_message_handler(handler)
-        await ad._handle(_msg("a", "book dance classes"))
-        await ad._handle(_msg("b", "reply to Michaela"))
+        await ad._handle(_msg("a", "book a hotel"))
+        await ad._handle(_msg("b", "reply to Sam"))
         await _until(lambda: running == set(gates))
         assert len(ad._active_sessions) == 2 and not ad._pending_messages and len(llm.calls) == 1
         messages, kw = llm.calls[0]
-        assert messages[1]["content"] == ("[MAIN] (working on it now)\nOwner: book dance classes\n"
-                                          "Assistant: (no answer yet)\n\nNew message:\nreply to Michaela")
+        assert messages[1]["content"] == ("[MAIN] (working on it now)\nOwner: book a hotel\n"
+                                          "Assistant: (no answer yet)\n\nNew message:\nreply to Sam")
         assert kw == {"temperature": 0, "max_tokens": 200, "timeout": 8, "purpose": "route message"}
         for gate_ in gates.values():
             gate_.set()
         await _until(lambda: not ad._active_sessions and len(sent) == 3)
         assert not cancelled
         ack = "**Task 1**\nStarted separately. To follow up: /t1 and your message. To stop: /t1 /stop"
-        assert _quotes(sent) == {ack: "pho_msg_b", "**Task 1**\ndone reply to Michaela": "pho_msg_b",
-                                 "done book dance classes": "pho_msg_a"}
-        assert ad._recent[T1][:2] == ("reply to Michaela", "done reply to Michaela")  # the ack is not an answer
+        assert _quotes(sent) == {ack: "pho_msg_b", "**Task 1**\ndone reply to Sam": "pho_msg_b",
+                                 "done book a hotel": "pho_msg_a"}
+        assert ad._recent[T1][:2] == ("reply to Sam", "done reply to Sam")  # the ack is not an answer
         await ad.cancel_background_tasks()
 
     _with_api(tmp_path, monkeypatch, scenario)
@@ -2574,10 +2574,10 @@ def test_merge_is_classified_once(tmp_path, monkeypatch):
 def test_auto_remembers_what_an_open_job_is_about(tmp_path, monkeypatch):
     ad = _adapter(tmp_path, monkeypatch)
     ad._llm = object()
-    ad._note(SPACE, asked="Research dance classes")
-    ad._note(SPACE, asked="only evenings " + "x" * 600)
+    ad._note(SPACE, asked="Research hiking boots")
+    ad._note(SPACE, asked="only waterproof " + "x" * 600)
     asked, answer, _ = ad._recent[SPACE]
-    assert asked.startswith("Research dance classes\nonly evenings") and not answer and len(asked) <= mod.ROUTE_TEXT_MAX
+    assert asked.startswith("Research hiking boots\nonly waterproof") and not answer and len(asked) <= mod.ROUTE_TEXT_MAX
     ad._note(SPACE, answer="Found 3")
     assert ad._recent[SPACE][:2] == (asked, "Found 3")
     ad._note(SPACE, asked="What's the weather?")

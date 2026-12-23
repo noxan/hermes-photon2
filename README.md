@@ -26,9 +26,9 @@ One DM can run several independent tasks, each with its own Hermes session:
 
 | You send | |
 | --- | --- |
-| `/task research dance classes in Augsburg` | starts task 1 and keeps running; the bot confirms with the number |
-| `/task draft a reply to Michaela` | task 2, alongside it |
-| `/t1 only evenings` | follow-up to task 1 |
+| `/task research hiking boots` | starts task 1 and keeps running; the bot confirms with the number |
+| `/task draft a reply to Sam` | task 2, alongside it |
+| `/t1 only waterproof` | follow-up to task 1 |
 | `/t1 /stop`, `/t1 /approve`, `/t2 /deny` | commands for that task only |
 
 A task's texts start with **Task n** and quote the message they answer, else the one that started it (voice messages can do neither). Messages without this syntax go to the normal conversation, whose `/stop`, `/approve` and `/deny` leave tasks alone. So answer a task's question with `/t<n> ...`; its approval prompts end with a line saying so.
