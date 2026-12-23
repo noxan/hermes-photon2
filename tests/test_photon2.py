@@ -2569,3 +2569,16 @@ def test_merge_is_classified_once(tmp_path, monkeypatch):
         assert len(llm.calls) == 1  # nothing to read without text
 
     _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_auto_remembers_what_an_open_job_is_about(tmp_path, monkeypatch):
+    ad = _adapter(tmp_path, monkeypatch)
+    ad._llm = object()
+    ad._note(SPACE, asked="Research dance classes")
+    ad._note(SPACE, asked="only evenings " + "x" * 600)
+    asked, answer, _ = ad._recent[SPACE]
+    assert asked.startswith("Research dance classes\nonly evenings") and not answer and len(asked) <= mod.ROUTE_TEXT_MAX
+    ad._note(SPACE, answer="Found 3")
+    assert ad._recent[SPACE][:2] == (asked, "Found 3")
+    ad._note(SPACE, asked="What's the weather?")
+    assert ad._recent[SPACE][:2] == ("What's the weather?", "")

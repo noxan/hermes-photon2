@@ -1229,7 +1229,10 @@ class Photon2Adapter(BasePlatformAdapter):
         """What routing knows of a chat: a new text of the owner's makes the answer before it stale."""
         if self._llm is None:
             return
-        last = "" if asked else self._recent.get(chat, ("",))[0]
+        last, answered, _ = self._recent.get(chat, ("", "", 0))
+        if asked and last and not answered:  # "only evenings" alone would hide what the open job is about
+            half = ROUTE_TEXT_MAX // 2
+            asked = f"{last[:half - 1]}\n{asked[:half]}"
         self._recent[chat] = (asked[:ROUTE_TEXT_MAX] or last, answer[:ROUTE_TEXT_MAX], time.monotonic())
 
     async def _route(self, space: str, sender: str, text: str, on_fetching, seq: Optional[int]) -> tuple:
