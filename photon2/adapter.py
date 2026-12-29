@@ -4,8 +4,9 @@ Env (profile-scoped): PHOTON2_PROJECT_ID, PHOTON2_API_KEY, PHOTON2_ALLOWED_USERS
 PHOTON2_HOME_CHANNEL (+ _NAME), PHOTON2_RECIPIENT (optional agent handle), PHOTON2_API_HOST.
 Never logs keys, message text, handles or names.
 
-One iMessage with files arrives as several events (text, file, file). A plain message is held for a short quiet
-window (extra.merge_window) and the attachment-only ones directly behind it join it: one turn, not three.
+One iMessage with files arrives as several events (text, file, file). The text goes to Hermes at once. Files are held
+for a short quiet window (extra.merge_window) so all of them make one turn, in the chat their text went to: it restarts
+the turn that began without them. Only a text that is queued behind a running job waits for its files.
 
 Parallel tasks in one DM: "/task <text>" starts one, "/t<n> <text>" (or an inline reply, if Photon names the
 parent) talks to it. Each is a chat of its own to Hermes, "<spaceId>~t<n>", so it has its own session, busy guard,
@@ -97,9 +98,11 @@ ONE_EMOJI = re.compile("[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|\U0001f3
 PHOTON_MESSAGE_ID = re.compile(r"pho_msg_\w+", re.ASCII)  # what parentMessageId accepts
 TASK_PREFIX = re.compile(r"\s*/(?:task|t([0-9]{1,9}))(?!\S)", re.IGNORECASE)  # not "/tasks", a Hermes command
 TASK_PROMPT = re.compile(r"(?<![\w/.~-])/(?:approve|deny|always|cancel)(?![\w/-])")  # what Hermes' prompts ask for
+LATE_NOTE = "[Sent together with the message just before.]"
 TASK_MESSAGES_MAX = 1000  # messages whose inline reply still finds its task
-MERGE_WINDOW = 4  # seconds a text waits for the files sent with it: Photon delivered them 2 to 3.3 s later
-MERGE_WINDOW_FILE = 1.5  # and a file for the next one: they came 0.5 to 0.9 s apart
+MERGE_WINDOW = 1.5  # quiet seconds a file waits for the next one: Photon delivered them 0.5 to 0.9 s apart
+MERGE_QUEUED = 4  # seconds a queued text waits for its files: they came 2 to 3.3 s behind it
+MERGE_LATE = 5  # seconds after a text in which files still belong to it
 MERGE_WINDOW_MAX = 5
 MERGE_HOLD_MAX = 10  # however many parts keep coming
 ROUTE_TIMEOUT = 8  # the stream waits for the verdict
@@ -806,6 +809,7 @@ class Photon2Adapter(BasePlatformAdapter):
         except (TypeError, ValueError):
             window = MERGE_WINDOW
         self._merge_window = min(max(0.0, window), MERGE_WINDOW_MAX)  # 0: off
+        self._last_text: Dict[tuple, tuple] = {}  # (space, sender) -> (chat, when): where files behind it belong
         self._recipient = get_scoped_secret("PHOTON2_RECIPIENT", "").strip()
         self._sio_factory = sio_factory or (lambda: socketio.AsyncClient(reconnection=False, handle_sigint=False))
         self._state = _State(_state_path(), self._project_id)
@@ -1192,16 +1196,17 @@ class Photon2Adapter(BasePlatformAdapter):
         return None if self._state.task(other)[0] == space and other != chat else hit
 
     async def _hold(self, follow: tuple, on_fetching, sender: str, chat: str, msg: dict, text: str,
-                    attachments: list) -> tuple:
-        """(message with the text, else the first; text; attachments; ids) of all that was sent together."""
+                    attachments: list, late=False) -> tuple:
+        """(message with the text, else the first; text; attachments; ids) of all that was sent together.
+
+        Waits MERGE_QUEUED for the first file and the merge window for each one after it."""
         peek, take = follow
         space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
         ids, attachments = [msg["id"]], list(attachments)
         end = time.monotonic() + MERGE_HOLD_MAX
 
         def quiet():  # when to stop waiting, unless another part comes
-            window = min(self._merge_window, MERGE_WINDOW_FILE) if attachments else self._merge_window
-            return min(end, time.monotonic() + window)
+            return min(end, time.monotonic() + (self._merge_window if attachments else MERGE_QUEUED))
 
         until = quiet()
         if on_fetching:  # /stop and /deny overtake the wait as they do a download
@@ -1213,7 +1218,7 @@ class Photon2Adapter(BasePlatformAdapter):
                     take()
                     await self._handle(event)
                     continue
-                hit = event and self._part(event, sender, space, chat, ids, bool(_said(text)))
+                hit = event and self._part(event, sender, space, chat, ids, late or bool(_said(text)))
                 if not hit:
                     break
                 take()
@@ -1344,16 +1349,21 @@ class Photon2Adapter(BasePlatformAdapter):
         guessed, ids = False, [msg_id]
         if chat == space and self._state.task(self._state.task_messages.get(msg_id, ""))[0] == space:
             chat, guessed = self._state.task_messages[msg_id], True  # a replay goes where it went
+        files = bool(attachments) and not _said(text) and not any(voice for _, voice in attachments)
+        late = False
+        if files and self._merge_window and chat == space and not guessed:
+            to, at = self._last_text.get((space, sender), (space, float("-inf")))
+            if time.monotonic() - at < MERGE_LATE:
+                chat, late = to, True
         if chat is None:
             chat = self._state.new_task(space, msg_id)
         if self._state.task(chat)[1]:
             self._state.record(chat, msg_id)  # saved before any wait: a /stop may reply to it
-        # Commands, tapbacks and possible answers to a prompt are never held.
-        if (follow and self._merge_window and msg["content"]["type"] != "reaction" and not text.lstrip().startswith("/")
-                and not self._restarts(text, space, sender)
+        # Only files are held, and never while a prompt is open: the answer to it may be next.
+        if (follow and self._merge_window and files
                 and not (self._waiting_in(space, sender) or self._waiting_in(chat, sender))):
             msg, text, attachments, ids = await self._hold(
-                follow, on_fetching, sender, chat, msg, text, attachments)
+                follow, on_fetching, sender, chat, msg, text, attachments, late)
             msg_id = msg["id"]
         asked = text
         if (chat == space and self._llm is not None and _said(text) and msg["content"]["type"] != "reaction"
@@ -1362,6 +1372,14 @@ class Photon2Adapter(BasePlatformAdapter):
             guessed = chat != space
             if chat is None:
                 chat = self._state.new_task(space, msg_id)
+            if follow and self._merge_window and text != asked and not attachments:  # "/queue": it waits anyway
+                msg, text, attachments, ids = await self._hold(
+                    follow, on_fetching, sender, chat, msg, text, attachments)
+                if seq is not None and seq < self._overtaken.get(chat, 0):
+                    text = text.removeprefix("/queue ")
+        if late:
+            guessed = True
+            text = "\n".join(filter(None, (text, LATE_NOTE)))
         if guessed:
             extra["allow_gateway_control"] = False  # a guess must never answer an approval or question
         _, number, root = self._state.task(chat)
@@ -1432,6 +1450,11 @@ class Photon2Adapter(BasePlatformAdapter):
         finally:
             if expedited and stop:  # no mark: /stop is idempotent and must also stop what it overtook
                 self._dedup.discard(msg_id)
+        if msg["content"]["type"] != "reaction":
+            if late or _said(asked) and not asked.lstrip().startswith("/"):
+                self._last_text[space, sender] = (chat, time.monotonic())
+            else:
+                self._last_text.pop((space, sender), None)
         if started:
             how = "Started separately" if guessed else "Started"
             self._answer(chat, msg_id, f"{how}. To follow up: /t{number} and your message. To stop: /t{number} /stop")

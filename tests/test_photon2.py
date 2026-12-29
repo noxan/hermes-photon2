@@ -2393,7 +2393,7 @@ def _parts(e):
             [Path(u).stem.removeprefix("att_") for u in e.media_urls])
 
 
-@pytest.mark.parametrize("order", [("text", "f1", "f2"), ("f1", "text", "f2"), ("f1", "f2", "text")])
+@pytest.mark.parametrize("order", [("f1", "text", "f2"), ("f1", "f2", "text")])
 def test_merge_sent_together(tmp_path, monkeypatch, order):
     async def scenario(ad, got, deliver, stream):
         read = []
@@ -2411,32 +2411,86 @@ def test_merge_sent_together(tmp_path, monkeypatch, order):
     _merging(tmp_path, monkeypatch, scenario)
 
 
-def test_merge_waits_as_long_as_photon_takes(tmp_path, monkeypatch):
+def test_merge_text_goes_at_once_and_its_files_follow(tmp_path, monkeypatch):
     """Seen live: files 2 to 3.3 s behind their text, 0.5 to 0.9 s apart, with status events in between."""
     async def scenario(ad, got, deliver, stream):
         status = {"type": "message.updated", "data": {"projectId": PROJECT, "object": {"id": "pho_msg_out"}}}
         deliver(_msg("t", "two files"))
-        await asyncio.sleep(3.3)
+        await asyncio.sleep(0.2)
+        assert [_parts(e) for e in got] == [("t", SPACE, "two files", [])] and got[0].allow_gateway_control
+        await asyncio.sleep(3.1)
         deliver(status, _file("f1"), {**status, "type": "message.failed"}, start=2)
         await asyncio.sleep(0.9)
-        assert not got and ad._state.cursor == 0
+        assert len(got) == 1 and ad._state.cursor == 2
         deliver(status, _file("f2"), start=5)
-        started = time.monotonic()
-        await _until(lambda: got)
-        assert time.monotonic() - started < 2.5  # after a file the wait is short
+        await _until(lambda: len(got) == 2)
         await asyncio.sleep(0.1)
-        assert [_parts(e) for e in got] == [("t", SPACE, "two files", ["f1", "f2"])] and ad._state.cursor == 6
+        assert _parts(got[1]) == ("f1", SPACE, mod.LATE_NOTE, ["f1", "f2"]) and ad._state.cursor == 6
+        assert not got[1].allow_gateway_control  # our words, not the user's
 
     _merging(tmp_path, monkeypatch, scenario, window=mod.MERGE_WINDOW)
 
 
+def test_merge_files_follow_a_text_into_its_new_task(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        _auto(ad, "NEW")
+        _busy(ad, SPACE)
+        ad._answer = lambda *a: None
+        deliver(_msg("t", "sum these up"), _file("f1"), _file("f2"))
+        await _until(lambda: len(got) == 2)
+        assert [_parts(e) for e in got] == [("t", T1, "sum these up", []), ("f1", T1, mod.LATE_NOTE, ["f1", "f2"])]
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("between", ["time", "command", "sender", "voice"])
+def test_merge_files_that_belong_to_nothing(tmp_path, monkeypatch, between):
+    async def scenario(ad, got, deliver, stream):
+        if between == "time":
+            monkeypatch.setattr(mod, "MERGE_LATE", 0.1)
+        ad._state.tasks[SPACE] = ["pho_msg_root"]
+        deliver(_msg("t", "/t1 two files"))
+        await _until(lambda: got)
+        await asyncio.sleep(0.2)
+        last = _file("f", handle=EMAIL.lower()) if between == "sender" else _file("f")
+        if between == "voice":  # a message of its own
+            last["data"]["object"]["content"]["type"] = "voice"
+        deliver(*([_msg("c", "/status")] if between == "command" else []), last, start=2)
+        await _until(lambda: got[-1].media_urls)
+        assert _parts(got[-1]) == ("f", last["data"]["object"]["space"]["id"], "", ["f"])
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_merge_queued_text_waits_for_its_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "MERGE_QUEUED", 0.8)
+
+    async def scenario(ad, got, deliver, stream):
+        _auto(ad, "UNSURE", "UNSURE")
+        _busy(ad, SPACE)
+        deliver(_msg("t", "and these"))
+        await asyncio.sleep(0.5)
+        assert not got  # the running job goes first anyway
+        deliver(_file("f1"), start=2)
+        await _until(lambda: got)
+        assert [_parts(e) for e in got] == [("t", SPACE, "/queue and these", ["f1"])]
+        deliver(_msg("u", "and this"), start=3)
+        await asyncio.sleep(0.2)
+        deliver(_msg("s", "/stop"), start=4)
+        await _until(lambda: len(got) == 4)
+        assert sorted((e.message_id[8:], e.text) for e in got[1:]) == [("s", "/stop"), ("s", "/stop"), ("u", "and this")]
+        assert got[-1].text == "/stop"  # the /stop came after it, and stops it too
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
 def test_merge_status_events_do_not_extend_the_wait(tmp_path, monkeypatch):
     async def scenario(ad, got, deliver, stream):
-        deliver(_msg("t", "hello"))
+        deliver(_file("f"))
         for seq in range(2, 8):
             await asyncio.sleep(0.2)
             deliver({"type": "message.updated", "data": {}}, start=seq)
-        assert [_parts(e) for e in got] == [("t", SPACE, "hello", [])]
+        assert [_parts(e) for e in got] == [("f", SPACE, "", ["f"])]
 
     _merging(tmp_path, monkeypatch, scenario, window=0.6)
 
@@ -2452,7 +2506,7 @@ def test_merge_files_without_text(tmp_path, monkeypatch):
 
 def test_merge_limits_the_whole(tmp_path, monkeypatch):
     async def scenario(ad, got, deliver, stream):
-        deliver(_msg("t", "many"), *(_file(f"f{n}") for n in range(mod.MAX_ATTACHMENTS + 2)))
+        deliver(*(_file(f"f{n}") for n in range(mod.MAX_ATTACHMENTS + 2)), _msg("t", "many"))
         await _until(lambda: got)
         assert len(got) == 1 and len(got[0].media_urls) == mod.MAX_ATTACHMENTS
         assert got[0].text == "many\n[2 more attachments were not downloaded.]" and got[0].allow_gateway_control
@@ -2461,18 +2515,17 @@ def test_merge_limits_the_whole(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("events", [
-    [_msg("a", "one"), _msg("b", "two")],
-    [_msg("a", "one"), _msg("b", "/new")],
-    [_msg("a", "one"), _msg("b", "restart gateway")],
-    [_msg("a", "one"), _tap("pho_msg_b")],
-    [_msg("a", "one"), _file("b", handle=EMAIL.lower())],
+    [_file("a"), _msg("b", "/new")],
+    [_file("a"), _msg("b", "restart gateway")],
+    [_file("a"), _tap("pho_msg_b")],
+    [_file("a"), _file("b", handle=EMAIL.lower())],
     [_file("a"), _msg("b", "/task x")],
 ])
 def test_merge_ends_at_anything_else(tmp_path, monkeypatch, events):
     async def scenario(ad, got, deliver, stream):
         deliver(*events, _file("last", handle="+15559999999"))
         await _until(lambda: len(got) >= 1)  # at once, not after the 5 s window
-        assert got[0].message_id == "pho_msg_a" and len(got[0].media_urls) == (events[0] == _file("a"))
+        assert got[0].message_id == "pho_msg_a" and len(got[0].media_urls) == 1
 
     started = time.monotonic()
     _merging(tmp_path, monkeypatch, scenario, window=5)
@@ -2502,6 +2555,25 @@ def test_merge_never_delays_an_answer(tmp_path, monkeypatch, _no_prompts, kind):
     _merging(tmp_path, monkeypatch, scenario, window=2)
 
 
+def test_merge_late_files_leave_the_next_text_alone(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        deliver(_msg("t", "a file"), _file("f"), _msg("n", "something else"))
+        await _until(lambda: len(got) == 3)
+        assert [_parts(e) for e in got] == [
+            ("t", SPACE, "a file", []), ("f", SPACE, mod.LATE_NOTE, ["f"]), ("n", SPACE, "something else", [])]
+
+    _merging(tmp_path, monkeypatch, scenario)
+
+
+def test_merge_never_joins_two_texts(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        deliver(_file("f"), _msg("a", "one"), _msg("b", "two"))
+        await _until(lambda: len(got) == 2)
+        assert [_parts(e) for e in got] == [("a", SPACE, "one", ["f"]), ("b", SPACE, "two", [])]
+
+    _merging(tmp_path, monkeypatch, scenario, window=2)
+
+
 def test_merge_off(tmp_path, monkeypatch):
     async def scenario(ad, got, deliver, stream):
         deliver(_msg("t", "two files"), _file("f1"), _file("f2"))
@@ -2516,7 +2588,7 @@ def test_merge_off(tmp_path, monkeypatch):
 
 def test_merge_stop_during_the_hold(tmp_path, monkeypatch):
     async def scenario(ad, got, deliver, stream):
-        deliver(_msg("t", "two files"), _file("f1"))
+        deliver(_file("f1"), _msg("t", "two files"))
         await asyncio.sleep(0.1)
         assert not got
         deliver(_msg("s", "/stop"), start=3)
@@ -2528,7 +2600,7 @@ def test_merge_stop_during_the_hold(tmp_path, monkeypatch):
 
 
 def test_merge_replays_after_a_drop_or_a_failure(tmp_path, monkeypatch):
-    events = _msg("t", "/task two files"), _file("f1"), _file("f2")
+    events = _file("f1"), _msg("t", "two files"), _file("f2")
 
     async def scenario(ad, got, deliver, stream):
         deliver(*events[:2])
@@ -2553,8 +2625,7 @@ def test_merge_replays_after_a_drop_or_a_failure(tmp_path, monkeypatch):
         await _until(lambda: got)
         await asyncio.sleep(0.4)
         await asyncio.gather(*ad._reply_tasks)
-        assert [_parts(e) for e in got] == [("t", T1, "two files", ["f1", "f2"])] and ad._state.cursor == 3
-        assert ad._state.tasks == {SPACE: ["pho_msg_t"]}
+        assert [_parts(e) for e in got] == [("t", SPACE, "two files", ["f1", "f2"])] and ad._state.cursor == 3
 
     _merging(tmp_path, monkeypatch, scenario)
 
@@ -2567,8 +2638,9 @@ def test_merge_into_a_task(tmp_path, monkeypatch, head):
         if head.startswith("/t1"):
             ad._state.tasks[SPACE] = ["pho_msg_root"]
         deliver(_msg("t", head), _file("f1"), _file("f2", parent="t"), _msg("other", "main text"))
-        await _until(lambda: len(got) == 2)
-        assert [_parts(e) for e in got] == [("t", T1, "two files", ["f1", "f2"]), ("other", SPACE, "main text", [])]
+        await _until(lambda: len(got) == 3)
+        assert [_parts(e) for e in got] == [("t", T1, "two files", []), ("f1", T1, mod.LATE_NOTE, ["f1", "f2"]),
+                                            ("other", SPACE, "main text", [])]
         assert {i[8:] for i, c in ad._state.task_messages.items() if c == T1} == {"t", "f1", "f2"}
         assert sent_to == ([(T1, "pho_msg_t", "Started")] if head.startswith("/task") else [])
 
