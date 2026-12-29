@@ -2411,6 +2411,36 @@ def test_merge_sent_together(tmp_path, monkeypatch, order):
     _merging(tmp_path, monkeypatch, scenario)
 
 
+def test_merge_waits_as_long_as_photon_takes(tmp_path, monkeypatch):
+    """Seen live: files 2 to 3.3 s behind their text, 0.5 to 0.9 s apart, with status events in between."""
+    async def scenario(ad, got, deliver, stream):
+        status = {"type": "message.updated", "data": {"projectId": PROJECT, "object": {"id": "pho_msg_out"}}}
+        deliver(_msg("t", "two files"))
+        await asyncio.sleep(3.3)
+        deliver(status, _file("f1"), {**status, "type": "message.failed"}, start=2)
+        await asyncio.sleep(0.9)
+        assert not got and ad._state.cursor == 0
+        deliver(status, _file("f2"), start=5)
+        started = time.monotonic()
+        await _until(lambda: got)
+        assert time.monotonic() - started < 2.5  # after a file the wait is short
+        await asyncio.sleep(0.1)
+        assert [_parts(e) for e in got] == [("t", SPACE, "two files", ["f1", "f2"])] and ad._state.cursor == 6
+
+    _merging(tmp_path, monkeypatch, scenario, window=mod.MERGE_WINDOW)
+
+
+def test_merge_status_events_do_not_extend_the_wait(tmp_path, monkeypatch):
+    async def scenario(ad, got, deliver, stream):
+        deliver(_msg("t", "hello"))
+        for seq in range(2, 8):
+            await asyncio.sleep(0.2)
+            deliver({"type": "message.updated", "data": {}}, start=seq)
+        assert [_parts(e) for e in got] == [("t", SPACE, "hello", [])]
+
+    _merging(tmp_path, monkeypatch, scenario, window=0.6)
+
+
 def test_merge_files_without_text(tmp_path, monkeypatch):
     async def scenario(ad, got, deliver, stream):
         deliver(_file("f1"), _file("f2"))
@@ -2479,7 +2509,7 @@ def test_merge_off(tmp_path, monkeypatch):
         assert [e.text for e in got] == ["two files", "", ""]
 
     _merging(tmp_path, monkeypatch, scenario, window=0)
-    for given, window in ((None, 1.5), (0, 0), (-1, 0), (2, 2), (60, 5), ("x", 1.5), (float("nan"), 0)):
+    for given, window in ((None, mod.MERGE_WINDOW), (0, 0), (-1, 0), (2, 2), (60, 5), ("x", mod.MERGE_WINDOW), (float("nan"), 0)):
         extra = {} if given is None else {"merge_window": given}
         assert mod.Photon2Adapter(PlatformConfig(enabled=True, extra=extra))._merge_window == window
 

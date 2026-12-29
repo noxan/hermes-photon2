@@ -98,9 +98,10 @@ PHOTON_MESSAGE_ID = re.compile(r"pho_msg_\w+", re.ASCII)  # what parentMessageId
 TASK_PREFIX = re.compile(r"\s*/(?:task|t([0-9]{1,9}))(?!\S)", re.IGNORECASE)  # not "/tasks", a Hermes command
 TASK_PROMPT = re.compile(r"(?<![\w/.~-])/(?:approve|deny|always|cancel)(?![\w/-])")  # what Hermes' prompts ask for
 TASK_MESSAGES_MAX = 1000  # messages whose inline reply still finds its task
-MERGE_WINDOW = 1.5  # quiet seconds a message waits for the rest of what was sent with it
+MERGE_WINDOW = 4  # seconds a text waits for the files sent with it: Photon delivered them 2 to 3.3 s later
+MERGE_WINDOW_FILE = 1.5  # and a file for the next one: they came 0.5 to 0.9 s apart
 MERGE_WINDOW_MAX = 5
-MERGE_HOLD_MAX = 6  # however many parts keep coming
+MERGE_HOLD_MAX = 10  # however many parts keep coming
 ROUTE_TIMEOUT = 8  # the stream waits for the verdict
 ROUTE_TEXT_MAX = 500
 ROUTE_RECENT = 30 * 60  # an idle task stays a candidate this long
@@ -1197,11 +1198,21 @@ class Photon2Adapter(BasePlatformAdapter):
         space, agent = msg["space"]["id"], msg["receivedBy"]["id"]
         ids, attachments = [msg["id"]], list(attachments)
         end = time.monotonic() + MERGE_HOLD_MAX
+
+        def quiet():  # when to stop waiting, unless another part comes
+            window = min(self._merge_window, MERGE_WINDOW_FILE) if attachments else self._merge_window
+            return min(end, time.monotonic() + window)
+
+        until = quiet()
         if on_fetching:  # /stop and /deny overtake the wait as they do a download
             on_fetching(True)
         try:
-            while (left := end - time.monotonic()) > 0:
-                event = await peek(min(self._merge_window, left))
+            while (left := until - time.monotonic()) > 0:
+                event = await peek(left)
+                if event and _obj(event).get("type") != "message.received":  # a status: not the user's next message
+                    take()
+                    await self._handle(event)
+                    continue
                 hit = event and self._part(event, sender, space, chat, ids, bool(_said(text)))
                 if not hit:
                     break
@@ -1215,6 +1226,7 @@ class Photon2Adapter(BasePlatformAdapter):
                 text = "\n".join(filter(None, (more, text) if _said(more) else (text, more)))
                 attachments += files
                 ids.append(part["id"])
+                until = quiet()
                 if self._state.task(chat)[1]:
                     self._state.record(chat, part["id"])
         finally:
